@@ -25,7 +25,7 @@ keeps its own ports and rotation.
 | grid N rotate | 0, 90, 180, 270 |
 | grid N leds | how brightness is shown, see below. E3 changes the mode, K3 opens the page |
 | grid N pages | for scripts that are too big for the grid, see below. E3 changes the page, K3 opens the settings |
-| grid N controls | for a grid that maps controls: E3 turns mapping on and off, K3 opens the controls page |
+| grid N controls | for a grid that maps controls, right below grid N to: K3 opens the controls page. It says MAPPING while mapping is on |
 
 **whole** is one grid the size of the real one. It keeps the LED settings and pages of
 kollektiv, and a whole grid can map controls.
@@ -72,7 +72,8 @@ another one on page 2.
 
 ## Map controls
 
-New in 0.6.0, and not tried on a real grid yet. Splitting, LEDs, pages and presets are tested on a 2011 256.
+New in 0.6, and tested on a 2011 256: every function, faders with range and length, saving per
+script and going back to a port.
 
 Set **grid N to** to `map controls`. Scripts don't see that grid any more: each key
 changes a param of the script that is running. norns' own midi mapping works as
@@ -80,22 +81,26 @@ before. The mappings are saved for each script, and for each layout and grid.
 
 To map:
 
-1. Turn **grid N controls** to `mapping`. Empty keys on the grid glow low. Keys
-   change nothing while mapping, and other grids keep playing.
+1. K3 on **grid N controls**, then K3 on **start mapping**. The page says MAPPING GRID N,
+   and empty keys on the grid glow low. Keys change nothing while mapping, and other
+   grids keep playing.
 2. Go to PARAMS. Mapping stays on.
 3. Press a key on the grid. It blinks.
 4. Turn a param (press K3 for an on/off or a trigger). The key is mapped.
    Repeat for more keys.
-5. Turn **grid N controls** back to `play`. Mapping is also off after a restart.
+5. Back on the controls page, K3 on **stop mapping**. Mapping is also off after a restart.
+
+Mapping is only started and stopped with K3, never with an encoder.
 
 A param that the script changes by itself is never mapped by mistake. Only a turn
-by hand counts.
+by hand counts. Two params with the same id (orgnwrms has two "reset") each map to the
+right one.
 
 The function is chosen from the param:
 
 | param | function |
 | --- | --- |
-| on/off | toggle (momentary ones: hold) |
+| on/off | toggle (momentary ones: momentary) |
 | trigger | trigger |
 | options | next value |
 | number | set value: the value it had when it was mapped |
@@ -104,20 +109,28 @@ The function is chosen from the param:
 low end. Faders can go across or up and down, from 2 keys to the whole width or height.
 They turn with the grid.
 
-**The controls page** (K3 on **grid N controls**) opens on the last key that was
-mapped. Press a key on the grid to choose another one. Keys don't play while the page
-is on the screen.
+**The controls page** (K3 on **grid N controls**): press a key on the grid to edit it.
+While the page is on the screen, the key you edit plays when you press it again, so you
+can try it there. Other keys are chosen for editing, and don't play. **param** and **function** are always the
+first two rows and **clear** the last, so changing the function only changes the rows
+below it. K2 goes back to the start of the page, and K2 again leaves it. Hold K3 while
+turning E3 for fine steps, as in PARAMS.
 
-- **function**: toggle, hold, trigger, next value, set value or fader. For fader,
-  press the end key on the grid: its row and column glow. Leaving the page stops it.
-  If the fader covers other controls, it asks first.
-- **value**: what set value sets.
-- **end key**: makes a fader longer or shorter. K3: press a new end key.
-- **clear**: turn E3, then K3.
+- **length** (faders): in keys. E3 to the right is longer, to the left shorter. K3:
+  press a new end key on the grid.
+- **low** and **high** (faders): the values of the first key and the end key, in the
+  units of the param. The keys between are spread along the param's own curve. A new
+  fader starts with the whole range.
+- **value** (set value): what the key sets.
+- **function**: toggle, momentary, trigger, next value, set value or fader, as far as
+  they fit the param. E3 picks one, shown with a `*`, and K3 gives it to the key. E2 to
+  another row, another key or leaving the page keeps the old one. For fader, press the end key on the grid: its row and column glow.
+  Leaving the page stops it. If the fader covers other controls, it asks first.
+- **clear**: K3, then K3 again.
 
 **LEDs**: while playing, a key shows the state of its param: on is bright, off is low,
-and a fader is lit up to its value. While mapping, steady keys are switches (toggle
-bright, hold mid), slow blinking keys are presses (trigger bright, next value mid, set
+and a fader is lit up to its value (below its range only the first key, above it all). While mapping, steady keys are switches (toggle
+bright, momentary mid), slow blinking keys are presses (trigger bright, next value mid, set
 value low), and fast blinking keys are faders. The grid's LED mode sets the levels. On
 mono, keys that are off and keys that only fire are dark, and while mapping only steady,
 slow and fast are shown.

@@ -11,7 +11,7 @@ local mod = require 'core/mods'
 local tabutil = require 'tabutil'
 local textentry = require 'textentry'
 
-local VERSION = "0.6.0"
+local VERSION = "0.6.4"
 local NAME = mod.this_name or "kollektiv"
 local PORTS = 4       -- norns has four grid ports
 local FIRST_ID = 9000 -- device ids of the parts (real devices count from 1)
@@ -463,15 +463,16 @@ end
 -- the mappings are saved for each script, layout and part
 
 local FNS = { "toggle", "hold", "trigger", "next", "set", "fader" }
-local FN_NAMES = { toggle = "toggle", hold = "hold", trigger = "trigger", next = "next value",
+local FN_NAMES = { toggle = "toggle", hold = "momentary", trigger = "trigger", next = "next value",
   set = "set value", fader = "fader" }
 -- how a function is shown in map mode: level, blink
 local MAP_LOOK = { toggle = { "high" }, hold = { "mid" }, trigger = { "high", "slow" },
   next = { "mid", "slow" }, set = { "low", "slow" }, fader = { "high", "fast" } }
 local T = { number = 1, option = 2, control = 3, taper = 5, trigger = 6, binary = 9 }
 
--- maps[layout id][part] = list of {x, y, x2, y2, id, fn, value}. x2, y2 is
--- the end key of a fader, value the raw value (0-1) that "set value" sets.
+-- maps[layout id][part] = list of {x, y, x2, y2, id, fn, value, lo, hi}. x2, y2
+-- is the end key of a fader and lo, hi its range, value the raw value (0-1)
+-- that "set value" sets.
 -- waiting: the key that is mapped by the next param that is turned.
 -- want_end: a fader that waits for its end key to be pressed
 local ctl = { maps = {}, mapping = {}, sel = {}, down = {}, pressed = {}, prev = {}, held = {} }
@@ -481,10 +482,27 @@ local function redraw_menu()
   if menu.shown and _menu.mode then mod.menu.redraw() end
 end
 
-local function param(id)
+-- the param of a control. two params of a script can have the same id (orgnwrms
+-- has two "reset"), so the place in the list is saved too, and the id is only
+-- used when the place has another param now
+local function param_of(c)
   local ps = rawget(_G, "params")
-  local i = ps and ps.lookup and ps.lookup[id]
+  if not (ps and ps.params) then return nil end
+  local at = c.index and ps.params[c.index]
+  if at and at.id == c.id then return at end
+  local i = ps.lookup and ps.lookup[c.id]
   return i and ps.params[i] or nil
+end
+
+-- where a param is in the list of the script, or nil
+local function index_of(p)
+  local ps = rawget(_G, "params")
+  if not (ps and ps.params and p.id) then return nil end
+  local i = ps.lookup and ps.lookup[p.id]
+  if i and ps.params[i] == p then return i end
+  for j, q in ipairs(ps.params) do
+    if q == p then return j end
+  end
 end
 
 -- every param that can be mapped as a value from 0 to 1
@@ -504,11 +522,12 @@ local function set_raw(p, r)
   elseif p.t == T.control or p.t == T.taper then p:set_raw(r) end
 end
 
--- the smallest change of the raw value
-local function step(p)
+-- the smallest change of the raw value. fine: K3 is held, as in the params
+-- menu of norns, which also turns 20 times slower then
+local function step(p, fine)
   if p.t == T.number and p.max > p.min then return 1 / (p.max - p.min) end
   if p.t == T.option and p.count > 1 then return 1 / (p.count - 1) end
-  return 0.01
+  return fine and 0.0005 or 0.01
 end
 
 local function value_text(p, r)
@@ -619,7 +638,8 @@ local function save_controls()
     for n, l in pairs(grids) do
       t[id][n] = {}
       for _, c in ipairs(l) do
-        table.insert(t[id][n], { x = c.x, y = c.y, x2 = c.x2, y2 = c.y2, id = c.id, fn = c.fn, value = c.value })
+        table.insert(t[id][n], { x = c.x, y = c.y, x2 = c.x2, y2 = c.y2, id = c.id, index = c.index,
+          fn = c.fn, value = c.value, lo = c.lo, hi = c.hi })
       end
     end
   end
@@ -630,11 +650,14 @@ local function read_control(s)
   if type(s) ~= "table" or type(s.id) ~= "string" or not FN_NAMES[s.fn] then return end
   local x, y = whole(s.x, 1, 16), whole(s.y, 1, 16)
   if not (x and y) then return end
-  local c = { x = x, y = y, id = s.id, fn = s.fn, value = util.clamp(tonumber(s.value) or 0, 0, 1) }
+  local c = { x = x, y = y, id = s.id, index = whole(s.index, 1, 100000), fn = s.fn,
+    value = util.clamp(tonumber(s.value) or 0, 0, 1) }
   if s.fn == "fader" then
     local x2, y2 = whole(s.x2, 1, 16), whole(s.y2, 1, 16)
     if not (x2 and y2) or (x2 ~= x and y2 ~= y) or (x2 == x and y2 == y) then return end
     c.x2, c.y2 = x2, y2
+    local lo, hi = tonumber(s.lo) or 0, tonumber(s.hi) or 1
+    if lo >= 0 and hi <= 1 and lo < hi then c.lo, c.hi = lo, hi end
   end
   return c
 end
@@ -661,7 +684,7 @@ end
 
 -- z: 1 pressed, 0 let go. i: the key on a fader
 local function play(c, i, z)
-  local p = param(c.id)
+  local p = param_of(c)
   if not allowed(p, c.fn) then return end
   ctl.pressed[c] = z == 1 or nil
   if c.fn == "hold" then
@@ -682,7 +705,10 @@ local function play(c, i, z)
     if p.t == T.option then p:set(p.selected % p.count + 1)
     else p:set(p.value >= p.max and p.min or p.value + 1) end
   elseif c.fn == "set" then set_raw(p, c.value)
-  elseif c.fn == "fader" then set_raw(p, i / (#cells(c) - 1)) end
+  elseif c.fn == "fader" then
+    local lo, hi = c.lo or 0, c.hi or 1
+    set_raw(p, lo + (hi - lo) * i / (#cells(c) - 1))
+  end
 end
 
 -- the levels of a grid in its led mode. idle: a key that only does
@@ -697,12 +723,17 @@ local function levels(n)
 end
 
 local function play_level(c, i, L)
-  local p = param(c.id)
+  local p = param_of(c)
   if not allowed(p, c.fn) then return L.low end
   local fn = c.fn
   if fn == "toggle" then return raw(p) >= 0.5 and L.high or L.low end
   if fn == "hold" then return ctl.pressed[c] and L.high or L.low end
-  if fn == "fader" then return i <= util.round(raw(p) * (#cells(c) - 1)) and L.high or L.low end
+  if fn == "fader" then
+    -- below the range only the first key is lit, above it all of them
+    local lo, hi = c.lo or 0, c.hi or 1
+    local at = util.clamp((raw(p) - lo) / (hi - lo), 0, 1)
+    return i <= util.round(at * (#cells(c) - 1)) and L.high or L.low
+  end
   if fn == "set" and math.abs(raw(p) - c.value) < step(p) / 2 then return L.high end
   return ctl.pressed[c] and L.high or L.idle
 end
@@ -767,7 +798,8 @@ end
 
 -- x, y: a new first key
 local function make_fader(n, c, x2, y2, x, y)
-  if c.id and not allowed(param(c.id), "fader") then return end
+  if c.id and not allowed(param_of(c), "fader") then return end
+  if c.fn ~= "fader" then c.lo, c.hi = nil, nil end
   c.x, c.y = x or c.x, y or c.y
   c.x2, c.y2, c.fn = x2, y2, "fader"
   remove_controls(n, (covered(n, cells(c), c)))
@@ -787,15 +819,17 @@ end
 local function learn_param(p)
   local w = ctl.waiting
   if not (w and ctl.mapping[w.n] and part_cfg(w.n) and part_cfg(w.n).controls) then return end
-  if not (p.id and param(p.id) == p) or #fns_for(p) == 0 then return end
+  local index = index_of(p)
+  if not index or #fns_for(p) == 0 then return end
   local n, l = w.n, list(w.n)
   local c = w.c
   if not (c and tabutil.contains(l, c)) then
     c = { x = w.x, y = w.y, x2 = w.x2, y2 = w.y2 }
     l[#l + 1] = c
   end
-  local same = c.id == p.id
-  c.id, c.value = p.id, raw(p)
+  local same = c.id == p.id and (c.index == nil or c.index == index)
+  if not same then c.lo, c.hi = nil, nil end
+  c.id, c.index, c.value = p.id, index, raw(p)
   if c.x2 and allowed(p, "fader") then
     c.fn = "fader"
   elseif not same or not allowed(p, c.fn) or c.fn == "fader" then
@@ -889,7 +923,17 @@ local function ctl_key(part, x, y, z)
         return
       end
     end
-    local c = control_at(n, x, y)
+    local c, i = control_at(n, x, y)
+    -- the key that is edited plays, so a function can be tried on the page
+    if c and c == ctl.sel[n] and not ctl.mapping[n] then
+      ctl.held[k] = { c, i }
+      play(c, i, 1)
+      draw_controls(part)
+      redraw_menu()
+      return
+    end
+    -- a function that was picked for the key before is not given
+    if c ~= ctl.sel[n] and editing(n) then menu.pages[#menu.pages].pick = nil end
     ctl.sel[n] = c
     ctl.sel_key = not c and { n = n, x = x, y = y } or nil
     if ctl.mapping[n] then
@@ -1594,18 +1638,24 @@ local function view_rows(n, page)
 end
 
 
-local function change_fn(n, c, p, d)
+-- E3 only picks a function: K3 gives it to the key
+local function pick_fn(page, c, p, d)
   local fns = fns_for(p)
   if #fns == 0 then return end
-  local cur = ctl.want_end and ctl.want_end.c == c and "fader" or c.fn
+  local cur = page.pick or (ctl.want_end and ctl.want_end.c == c and "fader") or c.fn
   local new = fns[util.clamp((tabutil.key(fns, cur) or 1) + d, 1, #fns)]
-  if new == cur then return end
+  page.pick = new ~= c.fn and new or nil
+end
+
+local function change_fn(n, c, p, new)
+  local cur = ctl.want_end and ctl.want_end.c == c and "fader" or c.fn
+  if not new or new == cur then return end
   -- a fader is made when its end key is pressed
   if new == "fader" then
     ctl.want_end = { n = n, c = c }
   else
     ctl.want_end = nil
-    if c.fn == "fader" then c.x2, c.y2 = nil, nil end
+    if c.fn == "fader" then c.x2, c.y2, c.lo, c.hi = nil, nil, nil, nil end
     if ctl.prev[c] then play(c, 0, 0) end
     c.fn = new
     if new == "set" then c.value = raw(p) end
@@ -1614,20 +1664,16 @@ local function change_fn(n, c, p, d)
   draw_part(n)
 end
 
--- the end key moves along its row or column, past the first key
-local function move_end(n, c, d)
+-- the length in keys. E3 to the right is longer, whichever way the fader goes
+local function change_length(n, c, d)
   local part = parts[n]
   local w, h = part and part.win_w or 16, part and part.win_h or 16
-  local x2, y2 = c.x2, c.y2
-  if y2 == c.y then
-    x2 = x2 + d
-    if x2 == c.x then x2 = x2 + d end
-    if x2 < 1 or x2 > w then return end
-  else
-    y2 = y2 + d
-    if y2 == c.y then y2 = y2 + d end
-    if y2 < 1 or y2 > h then return end
-  end
+  local len = #cells(c) + d
+  if len < 2 then return end
+  local dx = c.x2 > c.x and 1 or c.x2 < c.x and -1 or 0
+  local dy = c.y2 > c.y and 1 or c.y2 < c.y and -1 or 0
+  local x2, y2 = c.x + dx * (len - 1), c.y + dy * (len - 1)
+  if x2 < 1 or y2 < 1 or x2 > w or y2 > h then return end
   local _, keys = covered(n, cells { x = c.x, y = c.y, x2 = x2, y2 = y2 }, c)
   if keys > 0 then
     ctl.want_end = { n = n, c = c, confirm = { x2 = x2, y2 = y2, keys = keys } }
@@ -1638,32 +1684,69 @@ local function move_end(n, c, d)
   draw_part(n)
 end
 
--- a key is chosen by pressing it on the grid
+-- the range of a fader: low is the first key, high the end key
+local function change_range(c, p, which, d, fine)
+  local lo, hi, s = c.lo or 0, c.hi or 1, step(p, fine)
+  if which == "lo" then lo = util.clamp(lo + d * s, 0, hi - s)
+  else hi = util.clamp(hi + d * s, lo + s, 1) end
+  -- a step that is too small to see is no range
+  if hi - lo < s / 2 then return end
+  c.lo, c.hi = lo, hi
+  save_controls()
+end
+
+-- three views: the start, mapping, and one key that was pressed on the grid
 local function control_rows(n, page)
   local c = ctl.sel[n]
   if c and not tabutil.contains(list(n), c) then c, ctl.sel[n] = nil, nil end
-  page.title = "GRID " .. n .. " CONTROLS" .. (c and "  key " .. c.x .. "," .. c.y or "")
+  page.mark = nil
+  if ctl.mapping[n] then
+    page.title, page.mark = "MAPPING GRID " .. n, true
+    if not page.mapping_shown then page.pos, page.mapping_shown = 3, true end
+    return {
+      { label = "press a key, then" },
+      { label = "turn a param in PARAMS" },
+      { label = "stop mapping", value = function() return "K3" end,
+        press = function() set_mapping(n, false) end },
+    }
+  end
+  -- out of mapping the page starts at the top again
+  if page.mapping_shown then page.pos, page.mapping_shown = 1, nil end
   if not c then
+    page.title = "GRID " .. n .. " CONTROLS"
+    local rows = {
+      { label = "start mapping", value = function() return "K3" end,
+        press = function() set_mapping(n, true) end },
+      { label = "edit a key", value = function() return "press it" end },
+    }
     local k = ctl.sel_key
     if k and k.n == n then
-      return { { label = "key " .. k.x .. "," .. k.y, value = function() return "not mapped" end } }
+      rows[#rows + 1] = { label = "key " .. k.x .. "," .. k.y, value = function() return "not mapped" end }
     end
-    return { { label = "press a key to edit" } }
+    return rows
   end
-  local p = param(c.id)
+  page.title = "GRID " .. n .. "  key " .. c.x .. "," .. c.y
+  -- a function that was picked but not given goes with the key it was for
+  if page.pick_for ~= c then page.pick, page.pick_for = nil, c end
+  local p = param_of(c)
   local want = ctl.want_end and ctl.want_end.c == c and ctl.want_end
+  -- param and function are always the first rows, clear the last: changing
+  -- the function only changes the rows below it
   local rows = {
-    { label = "param", value = function() return p and tostring(p.name or c.id):sub(1, 16) or "missing" end },
-    { label = "function", value = function() return FN_NAMES[want and "fader" or c.fn] end,
-      change = function(d) change_fn(n, c, p, d) end },
+    { label = "param", value = function()
+      return p and tostring(p.name or c.id):sub(1, 16) or c.id:sub(1, 8) .. " (missing)"
+    end },
+    { label = "function", value = function()
+        if page.pick then return FN_NAMES[page.pick] .. " *" end
+        return FN_NAMES[want and "fader" or c.fn]
+      end,
+      change = function(d) pick_fn(page, c, p, d) end,
+      press = function()
+        local new = page.pick
+        page.pick = nil
+        change_fn(n, c, p, new)
+      end },
   }
-  if c.fn == "set" and p and not want then
-    rows[#rows + 1] = { label = "value", value = function() return value_text(p, c.value) end,
-      change = function(d)
-        c.value = util.clamp(c.value + d * step(p), 0, 1)
-        save_controls()
-      end }
-  end
   if want and want.confirm then
     -- K3 is pressed where the question is
     if not want.confirm.shown then page.pos, want.confirm.shown = #rows + 1, true end
@@ -1676,20 +1759,35 @@ local function control_rows(n, page)
   elseif want then
     rows[#rows + 1] = { label = "press the end key" }
   elseif c.fn == "fader" then
-    rows[#rows + 1] = { label = "end key", value = function() return c.x2 .. "," .. c.y2 end,
-      change = function(d) move_end(n, c, d) end,
+    rows[#rows + 1] = { label = "length", value = function() return #cells(c) .. " keys" end,
+      change = function(d) change_length(n, c, d) end,
       press = function()
         ctl.want_end = { n = n, c = c }
         draw_part(n)
       end }
+    if p then
+      rows[#rows + 1] = { label = "low", value = function() return value_text(p, c.lo or 0) end,
+        change = function(d, fine) change_range(c, p, "lo", d, fine) end }
+      rows[#rows + 1] = { label = "high", value = function() return value_text(p, c.hi or 1) end,
+        change = function(d, fine) change_range(c, p, "hi", d, fine) end }
+    end
   end
-  rows[#rows + 1] = { label = "clear", value = function() return page.clear and "K3 to clear" or "" end,
-    change = function() page.clear = true end,
+  if c.fn == "set" and p and not want then
+    rows[#rows + 1] = { label = "value", value = function() return value_text(p, c.value) end,
+      change = function(d, fine)
+        c.value = util.clamp(c.value + d * step(p, fine), 0, 1)
+        save_controls()
+      end }
+  end
+  -- K3, then K3 again. E2 to another row stops it
+  rows[#rows + 1] = { label = "clear", value = function() return page.clear and "K3 again to clear" or "K3" end,
     press = function()
-      if page.clear then
-        page.clear = nil
-        clear_control(n, c)
+      if not page.clear then
+        page.clear = true
+        return
       end
+      page.clear = nil
+      clear_control(n, c)
     end }
   return rows
 end
@@ -1699,6 +1797,15 @@ local function open_controls(n)
   open("GRID " .. n .. " CONTROLS", function() return control_rows(n, page) end)
   page = top()
   page.controls = n
+  -- K2 on a key goes back to the start of the page first
+  page.back = function()
+    if ctl.mapping[n] or not ctl.sel[n] then return false end
+    ctl.sel[n], ctl.sel_key = nil, nil
+    if ctl.want_end and ctl.want_end.n == n then ctl.want_end = nil end
+    page.pos = 1
+    draw_part(n)
+    return true
+  end
   -- a fader that waits for its end key is not made
   page.on_close = function()
     if ctl.want_end and ctl.want_end.n == n then ctl.want_end = nil end
@@ -1830,6 +1937,13 @@ local function main_rows()
         local at = part_cfg(n).controls and PORTS + 1 or port_of(n)
         set_target(n, util.clamp(at + d, 0, PORTS + 1), main.start)
       end }
+    -- only K3 opens it: mapping is never started by turning an encoder
+    if part_cfg(n).controls then
+      rows[#rows + 1] = { label = "grid " .. n .. " controls",
+        value = function() return ctl.mapping[n] and "MAPPING" or ">" end,
+        mark = function() return ctl.mapping[n] end,
+        press = function() open_controls(n) end }
+    end
     rows[#rows + 1] = { label = "grid " .. n .. " rotate",
       value = function() return tostring(part_cfg(n).rot * 90) end,
       change = function(d)
@@ -1840,12 +1954,7 @@ local function main_rows()
       value = function() return LED_MODES[led_cfg(n).mode] .. " >" end,
       change = function(d) set_led(n, "mode", util.clamp(led_cfg(n).mode + d, 0, 2)) end,
       press = function() open("GRID " .. n .. " LEDS", function() return led_rows(n) end) end }
-    if part_cfg(n).controls then
-      rows[#rows + 1] = { label = "grid " .. n .. " controls",
-        value = function() return (ctl.mapping[n] and "mapping" or "play") .. " >" end,
-        change = function(d) set_mapping(n, d > 0) end,
-        press = function() open_controls(n) end }
-    else
+    if not part_cfg(n).controls then
     rows[#rows + 1] = { label = "grid " .. n .. " pages",
       value = function() return view_text(n) end,
       change = function(d)
@@ -1870,6 +1979,7 @@ menu.init = function()
   menu.pages, menu.shown = { main }, true
 end
 menu.deinit = function()
+  menu.k3 = nil
   for _, page in ipairs(menu.pages) do
     if page.on_close then page.on_close() end
   end
@@ -1877,11 +1987,15 @@ menu.deinit = function()
 end
 
 menu.key = function(n, z)
+  -- K3 held: E3 turns in fine steps
+  if n == 3 then menu.k3 = z == 1 end
   if z ~= 1 or not cfg then
     if z == 1 and n == 2 then mod.menu.exit() end
     return
   end
   if n == 2 then
+    local page = top()
+    if page.back and page.back() then return mod.menu.redraw() end
     if #menu.pages <= 1 then return mod.menu.exit() end
     local gone = menu.pages[#menu.pages]
     menu.pages[#menu.pages], learn = nil, nil
@@ -1903,12 +2017,12 @@ menu.enc = function(n, d)
   if not cfg or d == 0 then return end
   local page = top()
   if n == 2 then
-    page.turning, page.sure, page.said, page.clear, learn = nil, nil, nil, nil, nil
+    page.turning, page.sure, page.said, page.clear, page.pick, learn = nil, nil, nil, nil, nil, nil
     page.pos = util.clamp(page.pos + (page == main and d or (d > 0 and 1 or -1)), 1, #page.rows())
   elseif n == 3 then
     local row = page.rows()[page.pos]
     if row and row.change then
-      row.change(d > 0 and 1 or -1)
+      row.change(d > 0 and 1 or -1, menu.k3)
       page.pos = util.clamp(page.pos, 1, #page.rows())
       save_config()
     end
@@ -1928,19 +2042,39 @@ menu.redraw = function()
   local page = top()
   local rows = page.rows()
   page.pos = util.clamp(page.pos, 1, #rows)
+  -- text on a lit box, for what must be seen at once (mapping is on)
+  local function marked(text, x, y, right, level)
+    local w = screen.text_extents(text) or #text * 5
+    local left = right and x - w or x
+    screen.level(level)
+    screen.rect(left - 2, y - 7, w + 4, 9)
+    screen.fill()
+    screen.level(0)
+    screen.move(x, y)
+    if right then screen.text_right(text) else screen.text(text) end
+  end
   local function line(i, row, selected)
     screen.level(selected and 15 or 4)
     screen.move(0, 10 * i)
     screen.text(row.label:sub(1, 22))
     if row.value then
-      screen.move(127, 10 * i)
-      screen.text_right(row.value())
+      local v = row.value()
+      if row.mark and row.mark() then
+        marked(v, 127, 10 * i, true, selected and 15 or 8)
+      else
+        screen.move(127, 10 * i)
+        screen.text_right(v)
+      end
     end
   end
   if page.title then
-    screen.level(4)
-    screen.move(0, 10)
-    screen.text(page.title:sub(1, 26))
+    if page.mark then
+      marked(page.title:sub(1, 26), 2, 10, false, 15)
+    else
+      screen.level(4)
+      screen.move(0, 10)
+      screen.text(page.title:sub(1, 26))
+    end
     -- four rows fit below the title
     local first = util.clamp(page.pos - 1, 1, math.max(1, #rows - 3))
     for i = first, math.min(first + 3, #rows) do line(i - first + 3, rows[i], i == page.pos) end
