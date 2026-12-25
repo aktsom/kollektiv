@@ -1,0 +1,1961 @@
+-- kollektiv
+-- split one monome 256 or 128 into separate grids.
+--
+-- the real grid is taken away from scripts and every part of it is added to
+-- norns as a grid of its own (own name, size, keys, leds and rotation).
+-- a part can also be set to map controls: its keys then change params of
+-- the script, and kollektiv draws them.
+-- settings: SYSTEM > MODS > KOLLEKTIV
+
+local mod = require 'core/mods'
+local tabutil = require 'tabutil'
+local textentry = require 'textentry'
+
+local VERSION = "0.6.0"
+local NAME = mod.this_name or "kollektiv"
+local PORTS = 4       -- norns has four grid ports
+local FIRST_ID = 9000 -- device ids of the parts (real devices count from 1)
+
+-- x, y: top left key on the 256. w, h: size before rotation.
+-- rot: rotation a part starts with (0-3 = 0, 90, 180, 270)
+local LAYOUTS = {
+  { id = "2x128tb", name = "2x128 top/bottom",
+    parts = { {x=1, y=1, w=16, h=8}, {x=1, y=9, w=16, h=8} } },
+  { id = "2x128lr", name = "2x128 left/right",
+    parts = { {x=1, y=1, w=8, h=16, rot=1}, {x=9, y=1, w=8, h=16, rot=1} } },
+  { id = "128+2x64", name = "128 + 2x64",
+    parts = { {x=1, y=1, w=16, h=8}, {x=1, y=9, w=8, h=8}, {x=9, y=9, w=8, h=8} } },
+  { id = "4x64", name = "4x64",
+    parts = { {x=1, y=1, w=8, h=8}, {x=9, y=1, w=8, h=8},
+              {x=1, y=9, w=8, h=8}, {x=9, y=9, w=8, h=8} } },
+  { id = "whole", name = "whole", parts = { {x=1, y=1, w=16, h=16} } },
+  -- these are for a 128. all others are for a 256
+  { id = "2x64", name = "2x64", size = 128,
+    parts = { {x=1, y=1, w=8, h=8}, {x=9, y=1, w=8, h=8} } },
+  { id = "whole128", name = "whole", size = 128, parts = { {x=1, y=1, w=16, h=8} } },
+}
+
+-- the layouts for a grid of this size, in the order of the menu
+local function layouts_of(keys)
+  local t = {}
+  for i, l in ipairs(LAYOUTS) do if (l.size or 256) == keys then t[#t + 1] = i end end
+  return t
+end
+local FIRST_128 = layouts_of(128)[1]
+
+-- how the 16 levels of a script are shown on the grid.
+-- 0 off: as they are. 1 4-step: three steps, each from a level of its own.
+-- 2 mono: every led is on or off
+local LED_MODES = { [0] = "off", "4-step", "mono" }
+local STEP_LEVELS = { low = 4, mid = 8, high = 15 } -- what is sent for a step
+-- the led settings of grids that map controls, after the ones of the ports
+local CTL_SLOT = PORTS + 2
+
+local cfg            -- settings (see default_config)
+local src            -- the grid that is split now: {id, serial, name, dev, size}
+local parts = {}     -- the parts of it that norns sees now
+local held = {}      -- keys that are down on the 256: [x + y*16] = {part, lx, ly}
+local override = {}  -- grid ports changed by the split: [port] = {set, pre}
+local presets = {}   -- list of {name, layout, parts, leds}
+local pages = {}     -- the page that a script shows now: [port] = 1, 2 ..
+local learn          -- the port whose page button is being learned
+local resuming = false
+local orig = {}      -- the norns functions that are wrapped
+local menu = { pages = {}, shown = false }
+
+---------------------------------------------------------------- settings
+
+-- led and page settings belong to the grid port, not to the part: the script
+-- on that port keeps them in every layout. index 1 is "none", 2 is port 1 ..
+-- leds are kept for each real grid, because grids differ in what they can show
+
+local function default_leds()
+  local t = {}
+  for i = 1, CTL_SLOT do t[i] = { mode = 0, low = 1, mid = 5, high = 12, on = 1 } end
+  return t
+end
+
+-- as: the size a script is told when its grid is smaller. 0 is the real size.
+-- button: the midi control that shows the next page
+local function default_views()
+  local t = {}
+  for i = 1, PORTS + 1 do t[i] = { as = 0 } end
+  return t
+end
+
+local function default_config()
+  local c = { split = true, uses = "auto", layout = 1, layout128 = FIRST_128, parts = {}, leds = {},
+    views = default_views() }
+  for _, l in ipairs(LAYOUTS) do
+    c.parts[l.id] = {}
+    for n, p in ipairs(l.parts) do
+      c.parts[l.id][n] = { port = n, rot = p.rot or 0, controls = false }
+    end
+  end
+  return c
+end
+
+local function data_path(file) return _path.data .. "kollektiv/" .. file end
+
+local function whole(v, lo, hi)
+  v = math.tointeger(tonumber(v))
+  return v and v >= lo and v <= hi and v or nil
+end
+
+-- the read_ functions copy what is valid from a saved table and leave the
+-- rest as it is: a damaged or older file never stops norns
+
+local function read_led(led, s)
+  if type(s) ~= "table" then return end
+  led.mode = whole(s.mode, 0, 2) or led.mode
+  led.on = whole(s.on, 1, 15) or led.on
+  local low, mid, high = whole(s.low, 1, 13), whole(s.mid, 2, 14), whole(s.high, 3, 15)
+  if low and mid and high and low < mid and mid < high then
+    led.low, led.mid, led.high = low, mid, high
+  end
+end
+
+local function read_leds(leds, saved)
+  if type(saved) ~= "table" then return end
+  for i = 1, CTL_SLOT do read_led(leds[i], saved[i]) end
+end
+
+local function read_views(views, saved)
+  if type(saved) ~= "table" then return end
+  for i = 1, PORTS + 1 do
+    local s = saved[i]
+    if type(s) == "table" then
+      if s.as == 0 or s.as == 128 or s.as == 256 then views[i].as = s.as end
+      local b = s.button
+      if type(b) == "table" and type(b.dev) == "string" and (b.kind == "cc" or b.kind == "note")
+        and whole(b.ch, 1, 16) and whole(b.num, 0, 127) then
+        views[i].button = { dev = b.dev, kind = b.kind, ch = b.ch, num = b.num }
+      end
+    end
+  end
+end
+
+local function read_parts(ps, saved)
+  if type(saved) ~= "table" then return end
+  local used = {}
+  for n, p in ipairs(ps) do
+    local s = saved[n]
+    if type(s) == "table" then
+      p.port = whole(s.port, 0, PORTS) or p.port
+      p.rot = whole(s.rot, 0, 3) or p.rot
+      p.controls = s.controls == true
+      if p.controls then p.port = 0 end
+    end
+    if used[p.port] then p.port = 0 end
+    if p.port > 0 then used[p.port] = true end
+  end
+end
+
+local function layout_index(id)
+  for i, l in ipairs(LAYOUTS) do if l.id == id then return i end end
+end
+
+local function load_table(file)
+  local ok, t = pcall(tabutil.load, data_path(file))
+  return ok and type(t) == "table" and t or nil
+end
+
+-- written next to the old file first, so a power cut can't leave half a file
+local function save_table(file, t)
+  local ok, err = pcall(function()
+    local to, new = data_path(file), data_path(file .. ".new")
+    util.make_dir(to:match("^(.*)/"))
+    local e = tabutil.save(t, new)
+    if e then error(e, 0) end
+    if not os.rename(new, to) then
+      os.remove(to) -- windows does not replace a file
+      assert(os.rename(new, to))
+    end
+  end)
+  if not ok then print("kollektiv: " .. file .. " not saved: " .. tostring(err)) end
+  return ok
+end
+
+local function load_config()
+  local c = default_config()
+  local t = load_table("settings.lua")
+  if not t then return c end
+  if type(t.split) == "boolean" then c.split = t.split end
+  if type(t.uses) == "string" and t.uses ~= "" then c.uses = t.uses end
+  local i = layout_index(t.layout)
+  if i and not LAYOUTS[i].size then c.layout = i end
+  i = layout_index(t.layout128)
+  if i and LAYOUTS[i].size == 128 then c.layout128 = i end
+  local all = type(t.parts) == "table" and t.parts or {}
+  for _, l in ipairs(LAYOUTS) do read_parts(c.parts[l.id], all[l.id]) end
+  read_views(c.views, t.views)
+  if type(t.leds) == "table" and t.leds[1] == nil then
+    for name, saved in pairs(t.leds) do
+      if type(name) == "string" then
+        c.leds[name] = default_leds()
+        read_leds(c.leds[name], saved)
+      end
+    end
+    if type(t.old_leds) == "table" then c.old_leds = default_leds() read_leds(c.old_leds, t.old_leds) end
+  else
+    -- until 0.4 there was one set for all grids. the first grid that is split
+    -- gets it. until 0.2 it was saved with the parts, and 0.1 had only "lift"
+    c.old_leds = default_leds()
+    read_leds(c.old_leds, t.leds)
+    local old = not t.leds and all[LAYOUTS[c.layout].id]
+    for n, p in ipairs(c.parts[LAYOUTS[c.layout].id]) do
+      local s = type(old) == "table" and old[n]
+      if type(s) == "table" then
+        read_led(c.old_leds[p.port + 1], { mode = s.leds or (s.lift == true and 1 or 0),
+          low = s.low, mid = s.mid, high = s.high, on = s.on })
+      end
+    end
+  end
+  return c
+end
+
+local function save_config()
+  save_table("settings.lua", { split = cfg.split, uses = cfg.uses, layout = LAYOUTS[cfg.layout].id,
+    layout128 = LAYOUTS[cfg.layout128].id, parts = cfg.parts, leds = cfg.leds, old_leds = cfg.old_leds, views = cfg.views })
+end
+
+-- the grid on the screen in Verdandi (norns on a computer)
+local function is_virtual(name) return name:find("^virtual grid") ~= nil end
+
+-- 256 or 128 for a grid that can be split, nil for others. a script can have
+-- turned it, so the shape doesn't count
+local function split_size(name, dev)
+  -- the grid that the combiner mod makes has no keys of its own
+  if name:find("^virtual") and not is_virtual(name) then return nil end
+  local keys = _norns.grid_cols(dev) * _norns.grid_rows(dev)
+  return (keys == 256 or keys == 128) and keys or nil
+end
+
+-- the connected grids that can be split: 256 before 128, real ones before the
+-- one on the screen, first connected first
+local function split_choices()
+  local t = {}
+  if src and not src.gone then t[1] = { id = src.id, name = src.name, size = src.size } end
+  for id, d in pairs(grid.devices) do
+    local size = d.dev and split_size(d.name, d.dev)
+    if size then t[#t + 1] = { id = id, name = d.name, size = size, device = d } end
+  end
+  table.sort(t, function(a, b)
+    if a.size ~= b.size then return a.size > b.size end
+    if is_virtual(a.name) ~= is_virtual(b.name) then return is_virtual(b.name) end
+    return a.id < b.id
+  end)
+  return t
+end
+
+-- cfg.uses is the name of a grid or "auto", which is a 256: a 128
+-- is what most scripts want whole, so it is only split when it is chosen
+local function wanted(name, size)
+  if cfg.uses == "auto" then return size == 256 end
+  return cfg.uses == name
+end
+
+local function find_target()
+  if src and not src.gone and wanted(src.name, src.size) then return src end
+  for _, c in ipairs(split_choices()) do
+    if wanted(c.name, c.size) then return c end
+  end
+end
+
+local function size()
+  local t = src or find_target()
+  return t and t.size or cfg.uses:find("^monome 128") and 128 or 256
+end
+
+local function layout() return LAYOUTS[size() == 128 and cfg.layout128 or cfg.layout] end
+local function part_cfg(n) return cfg.parts[layout().id][n] end
+
+---------------------------------------------------------------- a part
+
+local Part = {}
+Part.__index = Part
+
+local function part_name(n) return "kollektiv " .. n end
+local function is_part_name(s) return type(s) == "string" and s:find("^kollektiv %d+$") ~= nil end
+
+-- the port a part is on now. SYSTEM > DEVICES can have moved it
+local function port_of(n)
+  if not src then return part_cfg(n).port end
+  for i = 1, PORTS do
+    if grid.vports[i].name == part_name(n) then return i end
+  end
+  return 0
+end
+
+-- the led settings for the grid that is split, or will be. without a grid it
+-- is a set that the first new grid gets
+local function grid_leds()
+  local t = src or find_target()
+  if not t then
+    if cfg.leds[cfg.uses] then return cfg.leds[cfg.uses] end
+    cfg.old_leds = cfg.old_leds or default_leds()
+    return cfg.old_leds
+  end
+  if not cfg.leds[t.name] then
+    cfg.leds[t.name] = cfg.old_leds or default_leds()
+    cfg.old_leds = nil
+  end
+  return cfg.leds[t.name]
+end
+
+local function led_cfg(n)
+  if part_cfg(n).controls then return grid_leds()[CTL_SLOT] end
+  return grid_leds()[port_of(n) + 1]
+end
+
+local function blank()
+  local t = {}
+  for i = 1, 256 do t[i] = 0 end
+  return t
+end
+
+local function new_part(n, area)
+  local p = setmetatable({}, Part)
+  p.id = FIRST_ID + n
+  p.n = n
+  p.serial = src.serial .. "-" .. n
+  p.name = part_name(n)
+  p.dev = nil          -- there is no device of its own behind a part
+  p.area = area
+  p.controls = part_cfg(n).controls -- kollektiv reads its keys, no script
+  p.script_rot = 0     -- rotation asked for by the script
+  p.buf = blank()      -- what the script has drawn, [x + (y-1)*16]
+  p.key, p.tilt, p.remove, p.port = nil, nil, nil, nil
+  p:resize(part_cfg(n).port)
+  return p
+end
+
+-- key on a turned grid -> key on the grid as it is, in the same directions as
+-- norns does it. cols and rows: the size of the turned grid
+local function turn(r, x, y, cols, rows)
+  if r == 1 then return y, cols + 1 - x
+  elseif r == 2 then return cols + 1 - x, rows + 1 - y
+  elseif r == 3 then return rows + 1 - y, x end
+  return x, y
+end
+
+local function turn_back(r, x, y, cols, rows)
+  if r == 1 then return cols + 1 - y, x
+  elseif r == 2 then return cols + 1 - x, rows + 1 - y
+  elseif r == 3 then return y, rows + 1 - x end
+  return x, y
+end
+
+-- a part shows a window (win_w x win_h) of the surface that its script draws
+-- on (sur_w x sur_h). they are the same size unless the script is told that
+-- the grid is bigger, and then every page is a window of its own.
+-- port: the port the part is on, or gets
+function Part:resize(port)
+  self.view_port = port or self.view_port
+  local a = self.area
+  self.win_w, self.win_h = a.w, a.h
+  if part_cfg(self.n).rot % 2 == 1 then self.win_w, self.win_h = a.h, a.w end
+  self.sur_w, self.sur_h = self.win_w, self.win_h
+  local as = self.controls and 0 or cfg.views[self.view_port + 1].as
+  if as > a.w * a.h then self.sur_w, self.sur_h = 16, as // 16 end
+  self.cols, self.rows = self.sur_w, self.sur_h
+  if self.script_rot % 2 == 1 then self.cols, self.rows = self.sur_h, self.sur_w end
+  self.pages = (self.sur_w // self.win_w) * (self.sur_h // self.win_h)
+end
+
+function Part:page() return util.clamp(pages[self.view_port] or 1, 1, self.pages) end
+
+-- pages are counted from left to right, then down
+function Part:window()
+  local across = self.sur_w // self.win_w
+  local i = self:page() - 1
+  return i % across * self.win_w, i // across * self.win_h
+end
+
+-- key on the real grid -> script key
+function Part:from_grid(gx, gy)
+  local x, y = turn_back(part_cfg(self.n).rot, gx - self.area.x + 1, gy - self.area.y + 1,
+    self.win_w, self.win_h)
+  local ox, oy = self:window()
+  return turn_back(self.script_rot, x + ox, y + oy, self.cols, self.rows)
+end
+
+function Part:contains(gx, gy)
+  local a = self.area
+  return gx >= a.x and gx < a.x + a.w and gy >= a.y and gy < a.y + a.h
+end
+
+local function level(v) return util.clamp(math.floor(tonumber(v) or 0), 0, 15) end
+
+function Part:led(x, y, val, rel)
+  x, y = math.floor(x), math.floor(y)
+  if x < 1 or y < 1 or x > self.cols or y > self.rows then return end
+  local i = x + (y - 1) * 16
+  if rel then val = self.buf[i] + (tonumber(val) or 0) end
+  self.buf[i] = level(val)
+end
+
+function Part:all(val, rel)
+  for i = 1, 256 do
+    self.buf[i] = level(rel and self.buf[i] + (tonumber(val) or 0) or val)
+  end
+end
+
+local SAME = {}
+for v = 0, 15 do SAME[v] = v end
+
+-- script level -> level that is sent to the grid
+local function led_map(c)
+  local t = {}
+  for v = 0, 15 do
+    if c.mode == 1 then
+      t[v] = v >= c.high and STEP_LEVELS.high or v >= c.mid and STEP_LEVELS.mid
+        or v >= c.low and STEP_LEVELS.low or 0
+    elseif c.mode == 2 then
+      t[v] = v >= c.on and 15 or 0
+    else
+      t[v] = v
+    end
+  end
+  return t
+end
+
+-- the drawing goes to the 256 here and not earlier, and only the leds that
+-- changed: a part never shows a half finished picture of another part
+function Part:refresh()
+  if not src or src.gone or parts[self.n] ~= self then return end
+  -- the levels for controls are made for the led mode already
+  local map = self.controls and SAME or led_map(led_cfg(self.n))
+  local changed = false
+  local rot = part_cfg(self.n).rot
+  local ox, oy = self:window()
+  for wy = 1, self.win_h do
+    for wx = 1, self.win_w do
+      local x, y = turn_back(self.script_rot, wx + ox, wy + oy, self.cols, self.rows)
+      local v = map[self.buf[x + (y - 1) * 16]]
+      local gx, gy = turn(rot, wx, wy, self.win_w, self.win_h)
+      gx, gy = self.area.x + gx - 1, self.area.y + gy - 1
+      local k = gx + (gy - 1) * 16
+      if src.shown[k] ~= v then
+        src.shown[k] = v
+        _norns.grid_set_led(src.dev, gx, gy, v, false)
+        changed = true
+      end
+    end
+  end
+  if changed then _norns.monome_refresh(src.dev) end
+end
+
+-- the brightness of a grid can only be set for the whole 256, so a script
+-- that owns one part does not get to change it
+function Part:intensity(_) end
+
+function Part:tilt_enable(id, val)
+  if not src or src.gone then return end
+  if val == 1 then _norns.grid_tilt_enable(src.dev, id)
+  else _norns.grid_tilt_disable(src.dev, id) end
+end
+
+---------------------------------------------------------------- map controls
+
+-- a part that maps controls is on no port. each key of it changes a param of
+-- the script (or a row of keys is a fader), and kollektiv draws the keys.
+-- the mappings are saved for each script, layout and part
+
+local FNS = { "toggle", "hold", "trigger", "next", "set", "fader" }
+local FN_NAMES = { toggle = "toggle", hold = "hold", trigger = "trigger", next = "next value",
+  set = "set value", fader = "fader" }
+-- how a function is shown in map mode: level, blink
+local MAP_LOOK = { toggle = { "high" }, hold = { "mid" }, trigger = { "high", "slow" },
+  next = { "mid", "slow" }, set = { "low", "slow" }, fader = { "high", "fast" } }
+local T = { number = 1, option = 2, control = 3, taper = 5, trigger = 6, binary = 9 }
+
+-- maps[layout id][part] = list of {x, y, x2, y2, id, fn, value}. x2, y2 is
+-- the end key of a fader, value the raw value (0-1) that "set value" sets.
+-- waiting: the key that is mapped by the next param that is turned.
+-- want_end: a fader that waits for its end key to be pressed
+local ctl = { maps = {}, mapping = {}, sel = {}, down = {}, pressed = {}, prev = {}, held = {} }
+local now = function() local ok, t = pcall(util.time) return ok and t or os.clock() end
+
+local function redraw_menu()
+  if menu.shown and _menu.mode then mod.menu.redraw() end
+end
+
+local function param(id)
+  local ps = rawget(_G, "params")
+  local i = ps and ps.lookup and ps.lookup[id]
+  return i and ps.params[i] or nil
+end
+
+-- every param that can be mapped as a value from 0 to 1
+local function raw(p)
+  if p.t == T.number then return p.max > p.min and (p.value - p.min) / (p.max - p.min) or 0
+  elseif p.t == T.option then return p.count > 1 and (p.selected - 1) / (p.count - 1) or 0
+  elseif p.t == T.binary then return p.value
+  elseif p.t == T.control or p.t == T.taper then return p:get_raw() end
+  return 0
+end
+
+local function set_raw(p, r)
+  r = util.clamp(r, 0, 1)
+  if p.t == T.number then p:set(util.round(p.min + r * (p.max - p.min)))
+  elseif p.t == T.option then p:set(util.round(1 + r * (p.count - 1)))
+  elseif p.t == T.binary then p:set(r >= 0.5 and 1 or 0)
+  elseif p.t == T.control or p.t == T.taper then p:set_raw(r) end
+end
+
+-- the smallest change of the raw value
+local function step(p)
+  if p.t == T.number and p.max > p.min then return 1 / (p.max - p.min) end
+  if p.t == T.option and p.count > 1 then return 1 / (p.count - 1) end
+  return 0.01
+end
+
+local function value_text(p, r)
+  if p.t == T.number then return tostring(util.round(p.min + r * (p.max - p.min))) end
+  if p.t == T.option then return tostring(p.options[util.round(1 + r * (p.count - 1))]) end
+  local ok, v = pcall(function()
+    if p.t == T.control then return p.controlspec:map(r) end
+    return p:map_value(r)
+  end)
+  if not ok then return tostring(util.round(r, 0.01)) end
+  local units = p.t == T.control and p.controlspec.units or p.units
+  return util.round(v, 0.01) .. (units and units ~= "" and " " .. units or "")
+end
+
+-- the functions a param can have, in menu order
+local function fns_for(p)
+  local t = {}
+  if not p then return t end
+  local ok = {}
+  if p.t == T.trigger or (p.t == T.binary and p.behavior == "trigger") then ok.trigger = true
+  elseif p.t == T.binary then ok.toggle, ok.hold = true, true
+  elseif p.t == T.option or p.t == T.number then
+    ok.toggle, ok.hold, ok.next, ok.set, ok.fader = true, true, true, true, true
+  elseif p.t == T.control or p.t == T.taper then
+    ok.toggle, ok.hold, ok.set, ok.fader = true, true, true, true
+  end
+  for _, f in ipairs(FNS) do if ok[f] then t[#t + 1] = f end end
+  return t
+end
+
+local function allowed(p, fn) return p and tabutil.contains(fns_for(p), fn) end
+
+local function default_fn(p)
+  if p.t == T.binary and p.behavior == "momentary" then return "hold" end
+  if p.t == T.binary and p.behavior ~= "trigger" then return "toggle" end
+  if p.t == T.option then return "next" end
+  if p.t == T.number or p.t == T.control or p.t == T.taper then return "set" end
+  return fns_for(p)[1]
+end
+
+local function list(n)
+  local id = layout().id
+  ctl.maps[id] = ctl.maps[id] or {}
+  ctl.maps[id][n] = ctl.maps[id][n] or {}
+  return ctl.maps[id][n]
+end
+
+-- the keys of a control, from the first key to the end key
+local function cells(c)
+  if not c.x2 then return { { c.x, c.y } } end
+  local t = {}
+  local dx = c.x2 > c.x and 1 or c.x2 < c.x and -1 or 0
+  local dy = c.y2 > c.y and 1 or c.y2 < c.y and -1 or 0
+  local x, y = c.x, c.y
+  repeat
+    t[#t + 1] = { x, y }
+    local done = x == c.x2 and y == c.y2
+    x, y = x + dx, y + dy
+  until done
+  return t
+end
+
+-- the control on a key, and where the key is on it (0 is the first key)
+local function control_at(n, x, y)
+  for _, c in ipairs(list(n)) do
+    for i, k in ipairs(cells(c)) do
+      if k[1] == x and k[2] == y then return c, i - 1 end
+    end
+  end
+end
+
+-- the controls other than keep that have a key in ks, and how many keys they have
+local function covered(n, ks, keep)
+  local t, keys = {}, 0
+  for _, c in ipairs(list(n)) do
+    if c ~= keep then
+      local hit = false
+      for _, k in ipairs(cells(c)) do
+        for _, m in ipairs(ks) do if k[1] == m[1] and k[2] == m[2] then hit = true end end
+      end
+      if hit then t[c], keys = true, keys + #cells(c) end
+    end
+  end
+  return t, keys
+end
+
+local function remove_controls(n, set)
+  local l = list(n)
+  for i = #l, 1, -1 do
+    if set[l[i]] then table.remove(l, i) end
+  end
+  for k, c in pairs(ctl.sel) do if set[c] then ctl.sel[k] = nil end end
+  if ctl.waiting and set[ctl.waiting.c] then ctl.waiting.c = nil end
+end
+
+local function script_file()
+  local name = norns and norns.state and norns.state.name or ""
+  if name == "" or name == "none" then return nil end
+  return "controls/" .. (name:gsub("[^%w_%-]", "_")) .. ".lua"
+end
+
+local function save_controls()
+  local file = script_file()
+  if not file then return end
+  local t = {}
+  for id, grids in pairs(ctl.maps) do
+    t[id] = {}
+    for n, l in pairs(grids) do
+      t[id][n] = {}
+      for _, c in ipairs(l) do
+        table.insert(t[id][n], { x = c.x, y = c.y, x2 = c.x2, y2 = c.y2, id = c.id, fn = c.fn, value = c.value })
+      end
+    end
+  end
+  save_table(file, t)
+end
+
+local function read_control(s)
+  if type(s) ~= "table" or type(s.id) ~= "string" or not FN_NAMES[s.fn] then return end
+  local x, y = whole(s.x, 1, 16), whole(s.y, 1, 16)
+  if not (x and y) then return end
+  local c = { x = x, y = y, id = s.id, fn = s.fn, value = util.clamp(tonumber(s.value) or 0, 0, 1) }
+  if s.fn == "fader" then
+    local x2, y2 = whole(s.x2, 1, 16), whole(s.y2, 1, 16)
+    if not (x2 and y2) or (x2 ~= x and y2 ~= y) or (x2 == x and y2 == y) then return end
+    c.x2, c.y2 = x2, y2
+  end
+  return c
+end
+
+local function load_controls()
+  ctl.maps, ctl.sel, ctl.sel_key, ctl.waiting, ctl.want_end = {}, {}, nil, nil, nil
+  ctl.pressed, ctl.prev, ctl.held = {}, {}, {}
+  local file = script_file()
+  local t = file and load_table(file)
+  if not t then return end
+  for id, grids in pairs(t) do
+    if type(id) == "string" and type(grids) == "table" then
+      ctl.maps[id] = {}
+      for n, l in pairs(grids) do
+        if whole(n, 1, PORTS) and type(l) == "table" then
+          local out = {}
+          for _, s in ipairs(l) do out[#out + 1] = read_control(s) end
+          ctl.maps[id][n] = out
+        end
+      end
+    end
+  end
+end
+
+-- z: 1 pressed, 0 let go. i: the key on a fader
+local function play(c, i, z)
+  local p = param(c.id)
+  if not allowed(p, c.fn) then return end
+  ctl.pressed[c] = z == 1 or nil
+  if c.fn == "hold" then
+    if z == 1 then
+      ctl.prev[c] = raw(p)
+      set_raw(p, 1)
+    elseif ctl.prev[c] then
+      -- an on/off param is off again, others go back to where they were
+      set_raw(p, p.t == T.binary and 0 or ctl.prev[c])
+      ctl.prev[c] = nil
+    end
+    return
+  end
+  if z == 0 then return end
+  if c.fn == "toggle" then set_raw(p, raw(p) >= 0.5 and 0 or 1)
+  elseif c.fn == "trigger" then p:set(1)
+  elseif c.fn == "next" then
+    if p.t == T.option then p:set(p.selected % p.count + 1)
+    else p:set(p.value >= p.max and p.min or p.value + 1) end
+  elseif c.fn == "set" then set_raw(p, c.value)
+  elseif c.fn == "fader" then set_raw(p, i / (#cells(c) - 1)) end
+end
+
+-- the levels of a grid in its led mode. idle: a key that only does
+-- something when it is pressed
+local function levels(n)
+  local mode = led_cfg(n).mode
+  if mode == 2 then return { low = 0, mid = 15, high = 15, idle = 0 } end
+  if mode == 1 then
+    return { low = STEP_LEVELS.low, mid = STEP_LEVELS.mid, high = STEP_LEVELS.high, idle = STEP_LEVELS.mid }
+  end
+  return { low = 4, mid = 9, high = 15, idle = 9 }
+end
+
+local function play_level(c, i, L)
+  local p = param(c.id)
+  if not allowed(p, c.fn) then return L.low end
+  local fn = c.fn
+  if fn == "toggle" then return raw(p) >= 0.5 and L.high or L.low end
+  if fn == "hold" then return ctl.pressed[c] and L.high or L.low end
+  if fn == "fader" then return i <= util.round(raw(p) * (#cells(c) - 1)) and L.high or L.low end
+  if fn == "set" and math.abs(raw(p) - c.value) < step(p) / 2 then return L.high end
+  return ctl.pressed[c] and L.high or L.idle
+end
+
+local function blink(kind, t)
+  if kind == "slow" then return t % 1.2 < 0.6 end
+  if kind == "fast" then return t % 0.4 < 0.2 end
+  return true
+end
+
+local function draw_controls(part)
+  local n = part.n
+  local L = levels(n)
+  local mono = led_cfg(n).mode == 2
+  local t = now()
+  local buf, used = blank(), {}
+  local function put(x, y, v)
+    if x >= 1 and y >= 1 and x <= part.win_w and y <= part.win_h then buf[x + (y - 1) * 16] = v end
+  end
+  local mapping = ctl.mapping[n]
+  local want = ctl.want_end and ctl.want_end.n == n and ctl.want_end
+  if mapping or want then
+    for x = 1, part.win_w do for y = 1, part.win_h do put(x, y, L.low) end end
+  end
+  for _, c in ipairs(list(n)) do
+    for i, k in ipairs(cells(c)) do
+      used[k[1] + (k[2] - 1) * 16] = true
+      if mapping then
+        local look = MAP_LOOK[c.fn]
+        put(k[1], k[2], blink(look[2], t) and (mono and 15 or L[look[1]]) or 0)
+      else
+        put(k[1], k[2], play_level(c, i - 1, L))
+      end
+    end
+  end
+  local w = mapping and ctl.waiting and ctl.waiting.n == n and ctl.waiting
+  if w then
+    for _, k in ipairs(cells(w)) do put(k[1], k[2], blink("fast", t) and L.high or 0) end
+  end
+  if want then
+    -- the end key can be any free key in the row or the column of the first key
+    local c = want.c
+    for x = 1, part.win_w do if not used[x + (c.y - 1) * 16] then put(x, c.y, L.mid) end end
+    for y = 1, part.win_h do if not used[c.x + (y - 1) * 16] then put(c.x, y, L.mid) end end
+    put(c.x, c.y, blink("fast", t) and L.high or 0)
+  end
+  part.buf = buf
+  part:refresh()
+end
+
+local function draw_all()
+  for _, p in ipairs(parts) do
+    if p.controls then draw_controls(p) end
+  end
+end
+
+local function draw_part(n)
+  for _, p in ipairs(parts) do
+    if p.n == n and p.controls then draw_controls(p) end
+  end
+end
+
+-- x, y: a new first key
+local function make_fader(n, c, x2, y2, x, y)
+  if c.id and not allowed(param(c.id), "fader") then return end
+  c.x, c.y = x or c.x, y or c.y
+  c.x2, c.y2, c.fn = x2, y2, "fader"
+  remove_controls(n, (covered(n, cells(c), c)))
+  ctl.want_end, ctl.sel[n] = nil, c
+  save_controls()
+end
+
+local function clear_control(n, c)
+  remove_controls(n, { [c] = true })
+  if ctl.want_end and ctl.want_end.c == c then ctl.want_end = nil end
+  if ctl.prev[c] then play(c, 0, 0) end
+  save_controls()
+  draw_part(n)
+end
+
+-- the params menu turned a param
+local function learn_param(p)
+  local w = ctl.waiting
+  if not (w and ctl.mapping[w.n] and part_cfg(w.n) and part_cfg(w.n).controls) then return end
+  if not (p.id and param(p.id) == p) or #fns_for(p) == 0 then return end
+  local n, l = w.n, list(w.n)
+  local c = w.c
+  if not (c and tabutil.contains(l, c)) then
+    c = { x = w.x, y = w.y, x2 = w.x2, y2 = w.y2 }
+    l[#l + 1] = c
+  end
+  local same = c.id == p.id
+  c.id, c.value = p.id, raw(p)
+  if c.x2 and allowed(p, "fader") then
+    c.fn = "fader"
+  elseif not same or not allowed(p, c.fn) or c.fn == "fader" then
+    c.x2, c.y2, c.fn = nil, nil, default_fn(p)
+  end
+  remove_controls(n, (covered(n, cells(c), c)))
+  ctl.sel[n], ctl.sel_key, ctl.waiting = c, nil, nil
+  save_controls()
+  draw_part(n)
+  redraw_menu()
+end
+
+-- what a turn by hand calls. params that a script changes don't count
+local function wrap_params()
+  for _, name in ipairs { "number", "option", "control", "taper", "binary" } do
+    local ok, class = pcall(require, "core/params/" .. name)
+    if ok and type(class) == "table" and class.delta then
+      local delta = class.delta
+      class.delta = function(self, ...)
+        local r = table.pack(delta(self, ...))
+        if ctl.waiting then
+          local fine, err = pcall(learn_param, self)
+          if not fine then print("kollektiv: map: " .. tostring(err)) end
+        end
+        return table.unpack(r, 1, r.n)
+      end
+    end
+  end
+  -- a trigger can't be turned: it is pressed in the params menu
+  local ok, trig = pcall(require, "core/params/trigger")
+  if ok and type(trig) == "table" and trig.set then
+    local set = trig.set
+    trig.set = function(self, ...)
+      local r = table.pack(set(self, ...))
+      if ctl.waiting and _menu and _menu.mode then pcall(learn_param, self) end
+      return table.unpack(r, 1, r.n)
+    end
+  end
+end
+
+-- the controls page is open, and the norns menu is on the screen
+local function editing(n)
+  local page = menu.shown and _menu.mode ~= false and menu.pages[#menu.pages]
+  return page and page.controls == n
+end
+
+-- same row or same column, but not the same key
+local function in_line(ax, ay, bx, by) return (ax == bx) ~= (ay == by) end
+
+local function ctl_key(part, x, y, z)
+  local n = part.n
+  local k = n * 1000 + x + (y - 1) * 16
+  ctl.down[n] = ctl.down[n] or {}
+  local others = {}
+  for _, d in pairs(ctl.down[n]) do others[#others + 1] = d end
+  ctl.down[n][x + (y - 1) * 16] = z == 1 and { x, y } or nil
+  if z == 0 then
+    -- the release goes to the control the press went to
+    local h = ctl.held[k]
+    ctl.held[k] = nil
+    if h then play(h[1], h[2], 0) end
+    draw_controls(part)
+    return
+  end
+  local want = ctl.want_end
+  if want and want.n == n then
+    local c = want.c
+    if in_line(x, y, c.x, c.y) then
+      local _, keys = covered(n, cells { x = c.x, y = c.y, x2 = x, y2 = y }, c)
+      if keys > 0 then want.confirm = { x2 = x, y2 = y, keys = keys }
+      else make_fader(n, c, x, y) end
+      redraw_menu()
+    end
+    draw_controls(part)
+    return
+  end
+  if ctl.mapping[n] or editing(n) then
+    -- one key held and another pressed in its row or column: a fader
+    for _, o in ipairs(others) do
+      if in_line(o[1], o[2], x, y) then
+        local oc = control_at(n, o[1], o[2])
+        local w = ctl.waiting
+        if oc then
+          make_fader(n, oc, x, y, o[1], o[2])
+          if w and w.c == oc then ctl.waiting = nil end
+        elseif w and w.n == n and w.x == o[1] and w.y == o[2] then
+          w.x2, w.y2 = x, y
+        end
+        draw_controls(part)
+        redraw_menu()
+        return
+      end
+    end
+    local c = control_at(n, x, y)
+    ctl.sel[n] = c
+    ctl.sel_key = not c and { n = n, x = x, y = y } or nil
+    if ctl.mapping[n] then
+      ctl.waiting = { n = n, c = c, x = c and c.x or x, y = c and c.y or y, x2 = c and c.x2, y2 = c and c.y2 }
+    end
+    draw_controls(part)
+    redraw_menu()
+    return
+  end
+  local c, i = control_at(n, x, y)
+  if c then
+    ctl.held[k] = { c, i }
+    play(c, i, 1)
+  end
+  draw_controls(part)
+end
+
+local function set_mapping(n, on)
+  ctl.mapping[n] = on or nil
+  if not on and ctl.waiting and ctl.waiting.n == n then ctl.waiting = nil end
+  draw_part(n)
+end
+
+local function start_ticks()
+  if ctl.ticker or not (clock and clock.run) then return end
+  local ok, id = pcall(clock.run, function()
+    while true do
+      clock.sleep(1 / 15)
+      local ok, err = pcall(draw_all)
+      if not ok then print("kollektiv: controls: " .. tostring(err)) end
+    end
+  end)
+  if ok then ctl.ticker = id else print("kollektiv: no clock for controls: " .. tostring(id)) end
+end
+
+---------------------------------------------------------------- keys
+
+local function send_key(p, x, y, s)
+  if p.controls then return ctl_key(p, x, y, s) end
+  return orig.key(p.id, x, y, s)
+end
+
+local function release_keys(part)
+  for k, h in pairs(held) do
+    if part == nil or h[1] == part then
+      held[k] = nil
+      local ok, err = pcall(send_key, h[1], h[2], h[3], 0)
+      if not ok then print("kollektiv: key release: " .. tostring(err)) end
+    end
+  end
+end
+
+local function on_key(id, x, y, s)
+  if not (src and id == src.id) then return orig.key(id, x, y, s) end
+  local k = x + y * 16
+  if s == 0 then
+    -- a release always goes where the press went
+    local h = held[k]
+    held[k] = nil
+    if h then send_key(h[1], h[2], h[3], 0) end
+    return
+  end
+  for _, p in ipairs(parts) do
+    if p:contains(x, y) then
+      local lx, ly = p:from_grid(x, y)
+      held[k] = { p, lx, ly }
+      return send_key(p, lx, ly, s)
+    end
+  end
+end
+
+local function on_tilt(id, ...)
+  if not (src and id == src.id) then return orig.tilt(id, ...) end
+  for _, p in ipairs(parts) do
+    if not p.controls then orig.tilt(p.id, ...) end
+  end
+end
+
+Part.rotation = function(self, val)
+  val = whole(val, 0, 3)
+  if not val or val == self.script_rot then return end
+  release_keys(self)
+  self.script_rot = val
+  self.buf = blank()
+  self:resize()
+  self:refresh()
+  grid.update_devices()
+end
+
+---------------------------------------------------------------- ports
+
+-- the port names as they are without the split. ports that were changed by
+-- somebody else in the meantime are left alone
+local function names_without_split()
+  local t, seen = {}, {}
+  for i = 1, PORTS do
+    local nm = grid.vports[i].name
+    if override[i] and override[i].set == nm then nm = override[i].pre end
+    if is_part_name(nm) then nm = "none" end
+    if nm ~= "none" and seen[nm] then nm = "none" end
+    seen[nm] = true
+    t[i] = nm
+  end
+  return t
+end
+
+local function release_ports()
+  local t = names_without_split()
+  for i = 1, PORTS do grid.vports[i].name = t[i] end
+  override = {}
+end
+
+-- the virtual grid of Verdandi is closed: it must not keep a port
+local function forget(name)
+  local found = false
+  for i = 1, PORTS do
+    if grid.vports[i].name == name then grid.vports[i].name, found = "none", true end
+    local o = override[i]
+    if o and o.pre == name then o.pre = "none" end
+    if o and o.set == name then override[i] = nil end
+  end
+  if found then orig.update_devices() end
+end
+
+-- put the parts on their ports. another grid that was there moves to the
+-- next free port, and gets its old port back when the split ends
+local function claim_ports()
+  release_ports()
+  local pre, now, moved = {}, {}, {}
+  for i = 1, PORTS do
+    pre[i] = grid.vports[i].name
+    now[i] = pre[i] == src.name and "none" or pre[i]
+  end
+  for n in ipairs(parts) do
+    local port = part_cfg(n).port
+    if port > 0 then
+      if now[port] ~= "none" then moved[#moved + 1] = now[port] end
+      now[port] = part_name(n)
+    end
+  end
+  for _, nm in ipairs(moved) do
+    for i = 1, PORTS do
+      if now[i] == "none" then now[i] = nm break end
+    end
+  end
+  for i = 1, PORTS do
+    if now[i] ~= pre[i] then
+      grid.vports[i].name = now[i]
+      override[i] = { set = now[i], pre = pre[i] }
+    end
+  end
+  orig.update_devices()
+  -- a grid that was moved to a port nobody uses would keep its old picture
+  for _, d in pairs(grid.devices) do
+    for _, nm in ipairs(moved) do
+      if d.name == nm and not (d.port and grid.vports[d.port].key) then
+        d:all(0)
+        d:refresh()
+      end
+    end
+  end
+end
+
+---------------------------------------------------------------- split on, off
+
+local function announce(which, dev)
+  if type(grid[which]) ~= "function" then return end
+  local ok, err = pcall(grid[which], dev)
+  if not ok then print("kollektiv: grid." .. which .. ": " .. tostring(err)) end
+end
+
+local function remove_device(id)
+  local g = grid.devices[id]
+  if not g then return end
+  local vp = g.port and grid.vports[g.port]
+  if vp and vp.remove then
+    local ok, err = pcall(vp.remove)
+    if not ok then print("kollektiv: remove: " .. tostring(err)) end
+  end
+  announce("remove", g)
+  grid.devices[id] = nil
+end
+
+-- what is drawn on every port. it is handed to the part that gets the port,
+-- so a script that only draws when something changes doesn't go dark
+local function take_pictures()
+  local t = {}
+  for n, p in ipairs(parts) do
+    local port = port_of(n)
+    if port > 0 then
+      t[port] = { buf = p.buf, cols = p.cols, rows = p.rows, script_rot = p.script_rot }
+    end
+  end
+  return t
+end
+
+local function give_picture(p, pic, port)
+  p.script_rot = pic and pic.script_rot or 0
+  p:resize(port)
+  local fits = pic and pic.cols == p.cols and pic.rows == p.rows
+  p.buf = fits and pic.buf or blank()
+end
+
+local function make_parts(pictures)
+  for n, area in ipairs(layout().parts) do
+    parts[n] = new_part(n, area)
+    if pictures then give_picture(parts[n], pictures[part_cfg(n).port], part_cfg(n).port) end
+    -- scripts don't see a part that maps controls
+    if not parts[n].controls then grid.devices[parts[n].id] = parts[n] end
+  end
+  claim_ports()
+  for _, p in ipairs(parts) do
+    if p.controls then draw_controls(p) else p:refresh() end
+  end
+  for _, p in ipairs(parts) do
+    if not p.controls then announce("add", p) end
+  end
+end
+
+local function drop_parts()
+  release_keys()
+  local old = parts
+  for _, p in ipairs(old) do remove_device(p.id) end
+  parts = {}
+end
+
+local function dark()
+  src.shown = blank()
+  _norns.grid_all_led(src.dev, 0, false)
+  _norns.monome_refresh(src.dev)
+end
+
+-- pictures: what the parts showed on the grid that was split before, if any
+local function start_split(id, serial, name, dev, pictures)
+  local keys = split_size(name, dev)
+  src = { id = id, serial = serial, name = name .. " " .. serial, plain_name = name,
+    dev = dev, size = keys }
+  _norns.grid_set_rotation(dev, 0)
+  dark()
+  make_parts(pictures)
+  print("kollektiv: " .. src.name .. " is split, " .. layout().name)
+end
+
+-- gone: the grid was unplugged, so nothing may be written to it
+local function end_split(gone)
+  if not src then return end
+  src.gone = gone
+  drop_parts()
+  if not gone then dark() end
+  local s = src
+  src = nil
+  release_ports()
+  orig.update_devices()
+  return s
+end
+
+-- split the grid that the settings ask for, and only that one
+local function update_split(pictures)
+  local target = cfg.split and find_target() or nil
+  if src and target ~= src then
+    local s = end_split(false)
+    orig.add(s.id, s.serial, s.plain_name, s.dev)
+    -- scripts look at port 1: a whole grid must not end up behind an empty one
+    if not target and grid.vports[1].name == "none" then
+      for i = 2, PORTS do
+        if grid.vports[i].name == s.name then grid.vports[i].name = "none" end
+      end
+      grid.vports[1].name = s.name
+      orig.update_devices()
+      announce("add", grid.devices[s.id])
+    end
+  end
+  if target and not src then
+    local d = grid.devices[target.id]
+    -- Verdandi gives the ports back that its own grid has taken
+    if is_virtual(d.name) then orig.remove(target.id) else remove_device(target.id) end
+    -- the name of a device is "<name> <serial>"
+    start_split(target.id, d.serial, d.name:sub(1, #d.name - #d.serial - 1), d.dev, pictures)
+  end
+end
+
+-- uses: nil turns the split off
+local function set_share(uses)
+  if uses == (cfg.split and cfg.uses or nil) then return end
+  cfg.split = uses ~= nil
+  cfg.uses = uses or cfg.uses
+  update_split()
+end
+
+---------------------------------------------------------------- changes in the menu
+
+-- change: a function that changes cfg.layout or the ports and rotations of it
+local function rebuild(change)
+  if not src then return change() end
+  local pictures = take_pictures()
+  drop_parts()
+  change()
+  make_parts(pictures)
+end
+
+local function layout_now() return size() == 128 and cfg.layout128 or cfg.layout end
+
+local function set_layout(i)
+  if i == layout_now() then return end
+  local small = size() == 128
+  rebuild(function()
+    if small then cfg.layout128 = i else cfg.layout = i end
+  end)
+end
+
+local function ports_now()
+  local t = {}
+  for i in ipairs(layout().parts) do t[i] = port_of(i) end
+  return t
+end
+
+-- start: the ports when the encoder began to turn. a port that is only
+-- passed on the way to another one goes back to the part that had it
+local function set_port(n, port, start)
+  local before = ports_now()
+  if port == before[n] then return end
+  release_keys()
+  local pictures = take_pictures()
+  for i in ipairs(before) do part_cfg(i).port = start[i] end
+  for i in ipairs(layout().parts) do
+    if i ~= n and part_cfg(i).port == port and port > 0 then part_cfg(i).port = start[n] end
+  end
+  part_cfg(n).port = port
+  if not src then return end
+  for i, p in ipairs(parts) do give_picture(p, pictures[part_cfg(i).port], part_cfg(i).port) end
+  claim_ports()
+  for i, p in ipairs(parts) do
+    if p.controls then draw_controls(p) else p:refresh() end
+    if p.port and p.port ~= before[i] then announce("add", p) end
+  end
+end
+
+-- v: a port, 0 for none or PORTS + 1 for map controls
+local function set_target(n, v, start)
+  local pc = part_cfg(n)
+  if v == PORTS + 1 then
+    if pc.controls then return end
+    rebuild(function()
+      for i in ipairs(start) do part_cfg(i).port = start[i] end
+      pc.port, pc.controls = 0, true
+    end)
+  elseif pc.controls then
+    if ctl.waiting and ctl.waiting.n == n then ctl.waiting = nil end
+    ctl.mapping[n], ctl.want_end = nil, nil
+    rebuild(function() pc.port, pc.controls = 0, false end)
+    set_port(n, v, start)
+  else
+    set_port(n, v, start)
+  end
+end
+
+-- the size of a part can have changed
+local function refit(p)
+  local cols, rows = p.cols, p.rows
+  p:resize()
+  local changed = p.cols ~= cols or p.rows ~= rows
+  if p.controls then return draw_controls(p) end
+  if changed then p.buf = blank() end
+  p:refresh()
+  if changed then
+    orig.update_devices()
+    announce("add", p)
+  end
+end
+
+local function set_rotation(n, rot)
+  if parts[n] then release_keys(parts[n]) end
+  part_cfg(n).rot = rot
+  if parts[n] then refit(parts[n]) end
+end
+
+local function set_as(n, as)
+  local view = cfg.views[port_of(n) + 1]
+  if view.as == as then return end
+  if parts[n] then release_keys(parts[n]) end
+  view.as = as
+  if parts[n] then refit(parts[n]) end
+end
+
+-- keys that are held stay held for the script: one can be held on one page
+-- while another one is pressed on the next
+local function set_page(p, page)
+  pages[p.view_port] = page
+  p:refresh()
+end
+
+local function next_page(port)
+  for _, p in ipairs(parts) do
+    if p.view_port == port and p.pages > 1 then set_page(p, p:page() % p.pages + 1) end
+  end
+end
+
+local function set_led(n, name, v)
+  led_cfg(n)[name] = v
+  if parts[n] and parts[n].controls then draw_controls(parts[n])
+  elseif parts[n] then parts[n]:refresh() end
+end
+
+---------------------------------------------------------------- presets
+
+-- a preset has the layout with its ports and rotations, all led settings and
+-- the sizes scripts are told. the page buttons are the same in all of them
+
+local function load_presets()
+  local list = {}
+  local t = load_table("presets.lua")
+  if not t then
+    -- keep a file that can't be read instead of writing over it
+    if util.file_exists(data_path("presets.lua")) then
+      os.remove(data_path("presets.damaged"))
+      os.rename(data_path("presets.lua"), data_path("presets.damaged"))
+      print("kollektiv: presets.lua can't be read, kept as presets.damaged")
+    end
+    return list
+  end
+  for _, s in ipairs(t) do
+    if type(s) == "table" and layout_index(s.layout) then
+      local d = default_config()
+      read_parts(d.parts[s.layout], s.parts)
+      local leds, as = default_leds(), {}
+      read_leds(leds, s.leds)
+      for i = 1, PORTS + 1 do
+        local v = type(s.as) == "table" and s.as[i]
+        as[i] = (v == 128 or v == 256) and v or 0
+      end
+      list[#list + 1] = { name = tostring(s.name or "preset"), layout = s.layout,
+        parts = d.parts[s.layout], leds = leds, as = as }
+    end
+  end
+  return list
+end
+
+local function free_name(name, but)
+  name = name:gsub("^%s+", ""):gsub("%s+$", "")
+  if name == "" then name = "preset" end
+  local function taken(s)
+    for i, p in ipairs(presets) do if i ~= but and p.name == s then return true end end
+  end
+  local try, n = name, 2
+  while taken(try) do try, n = name .. " " .. n, n + 1 end
+  return try
+end
+
+local function current_as_preset(name)
+  local d = default_config()
+  local id = layout().id
+  for n, p in ipairs(d.parts[id]) do
+    p.port, p.rot, p.controls = port_of(n), part_cfg(n).rot, part_cfg(n).controls
+  end
+  local leds, as = default_leds(), {}
+  read_leds(leds, grid_leds())
+  for i, v in ipairs(cfg.views) do as[i] = v.as end
+  return { name = name, layout = id, parts = d.parts[id], leds = leds, as = as }
+end
+
+-- returns what the menu says about it
+local function apply_preset(p)
+  local i = layout_index(p.layout)
+  local needs = LAYOUTS[i].size or 256
+  if needs ~= size() then return "needs a " .. needs end
+  rebuild(function()
+    if needs == 256 then cfg.layout = i else cfg.layout128 = i end
+    for n, c in ipairs(cfg.parts[p.layout]) do
+      c.port, c.rot, c.controls = p.parts[n].port, p.parts[n].rot, p.parts[n].controls == true
+    end
+    read_leds(grid_leds(), p.leds)
+    for i, v in ipairs(cfg.views) do v.as = p.as[i] end
+  end)
+  return "loaded"
+end
+
+---------------------------------------------------------------- page buttons
+
+local function same_button(a, b)
+  return a and a.dev == b.dev and a.kind == b.kind and a.ch == b.ch and a.num == b.num
+end
+
+local function page_button(id, data)
+  local status = data[1] and data[1] & 0xf0
+  local kind = status == 0xb0 and "cc" or status == 0x90 and "note"
+  -- a press only: letting go is a note off, or a value of 0
+  if not kind or (data[3] or 0) == 0 then return end
+  local dev = midi.devices[id]
+  local b = { dev = dev and dev.name or "", kind = kind, ch = (data[1] & 0x0f) + 1, num = data[2] }
+  if learn then
+    cfg.views[learn + 1].button = b
+    learn = nil
+    save_config()
+    redraw_menu()
+    return
+  end
+  local hit = false
+  for port = 1, PORTS do
+    if same_button(cfg.views[port + 1].button, b) then
+      next_page(port)
+      hit = true
+    end
+  end
+  if hit then redraw_menu() end
+end
+
+-- scripts get everything too. the message that is learned is the only
+-- one that is kept from them
+local function on_midi(id, data)
+  local learning = learn
+  if not learning then orig.midi_event(id, data) end
+  local ok, err = pcall(page_button, id, data)
+  if not ok then print("kollektiv: midi: " .. tostring(err)) end
+  if learning and learn then orig.midi_event(id, data) end
+end
+
+---------------------------------------------------------------- wrapped norns functions
+
+local function install()
+  orig.key, orig.tilt = _norns.grid.key, _norns.grid.tilt
+  orig.add, orig.remove = _norns.grid.add, _norns.grid.remove
+  orig.update_devices = grid.update_devices
+  orig.save_state, orig.resume = norns.state.save_state, norns.state.resume
+
+  orig.midi_event = _norns.midi.event
+  _norns.midi.event = on_midi
+  _norns.grid.key = on_key
+  _norns.grid.tilt = on_tilt
+
+  -- the open menu shows the change at once
+  local function add(id, serial, name, dev)
+    local keys = split_size(name, dev)
+    if cfg.split and not src and keys and wanted(name .. " " .. serial, keys) then
+      start_split(id, serial, name, dev)
+    else
+      orig.add(id, serial, name, dev)
+    end
+  end
+
+  _norns.grid.add = function(...)
+    add(...)
+    redraw_menu()
+  end
+
+  local function remove(id)
+    if src and id == src.id then
+      -- another grid that fits the setting takes over at once, with the
+      -- pictures of the scripts, so they don't have to be loaded again
+      local pictures = take_pictures()
+      end_split(true)
+      update_split(pictures)
+      return
+    end
+    local g = grid.devices[id]
+    if g and not g.port then
+      -- norns itself stops with an error for a grid that is on no port
+      remove_device(id)
+      grid.update_devices()
+      return
+    end
+    orig.remove(id)
+    if g and is_virtual(g.name) then forget(g.name) end
+  end
+
+  _norns.grid.remove = function(id)
+    remove(id)
+    redraw_menu()
+  end
+
+  -- norns reads the saved ports after the mods have started: the parts get
+  -- their ports again then, before the last script is loaded
+  grid.update_devices = function()
+    if resuming then
+      resuming = false
+      override = {}
+      if src then return claim_ports() end
+    end
+    return orig.update_devices()
+  end
+
+  norns.state.resume = function(...)
+    resuming = true
+    local r = table.pack(pcall(orig.resume, ...))
+    resuming = false
+    if not r[1] then error(r[2], 0) end
+    return table.unpack(r, 2, r.n)
+  end
+
+  -- the names of the parts are never saved as norns settings, so nothing is
+  -- left behind when the mod is turned off or removed
+  norns.state.save_state = function(...)
+    local now, plain = {}, names_without_split()
+    for i = 1, PORTS do
+      now[i] = grid.vports[i].name
+      grid.vports[i].name = plain[i]
+    end
+    local r = table.pack(pcall(orig.save_state, ...))
+    for i = 1, PORTS do grid.vports[i].name = now[i] end
+    if not r[1] then error(r[2], 0) end
+    return table.unpack(r, 2, r.n)
+  end
+end
+
+mod.hook.register("system_post_startup", "kollektiv start", function()
+  cfg = load_config()
+  presets = load_presets()
+  install()
+  wrap_params()
+  update_split()
+  start_ticks()
+end)
+
+-- the mappings of the script that is loaded now
+mod.hook.register("script_post_init", "kollektiv controls", function()
+  if not cfg then return end
+  load_controls()
+  start_ticks()
+  draw_all()
+end)
+
+-- norns stops every clock of the script that ends, this one too
+mod.hook.register("script_post_cleanup", "kollektiv controls", function()
+  ctl.ticker, ctl.waiting, ctl.want_end = nil, nil, nil
+  for k, h in pairs(ctl.held) do
+    ctl.held[k] = nil
+    pcall(play, h[1], h[2], 0)
+  end
+end)
+
+---------------------------------------------------------------- menu
+
+-- a page is {title, rows = function, pos}. the main list is page 1, pages that
+-- are opened from it are put on top. a row can have value (text on the
+-- right), change (E3) and press (K3)
+local main
+
+local function open(title, rows) learn = nil menu.pages[#menu.pages + 1] = { title = title, rows = rows, pos = 1 } end
+local function top() return menu.pages[#menu.pages] end
+local function range(from, to) return from == to and tostring(from) or from .. "-" .. to end
+
+-- a step ends where the next one begins, so there is one number to set for
+-- each: the first script level it shows
+local function led_rows(n)
+  local c = led_cfg(n)
+  local rows = { { label = "mode", value = function() return LED_MODES[c.mode] end,
+    change = function(d) set_led(n, "mode", util.clamp(c.mode + d, 0, 2)) end } }
+  -- controls are drawn with the levels of the mode
+  if part_cfg(n).controls then return rows end
+  local function add(name, lo, hi, last)
+    rows[#rows + 1] = { label = name,
+      value = function() return range(c[name], last) end,
+      change = function(d) set_led(n, name, util.clamp(c[name] + d, lo, hi)) end }
+  end
+  if c.mode == 1 then
+    add("low", 1, c.mid - 1, c.mid - 1)
+    add("mid", c.low + 1, c.high - 1, c.high - 1)
+    add("high", c.mid + 1, 15, 15)
+  elseif c.mode == 2 then
+    add("on", 1, 15, 15)
+  end
+  return rows
+end
+
+-- page: a mapped button is only cleared by E3 and then K3, so that it can't
+-- be lost by turning the wrong encoder
+local function view_rows(n, page)
+  local port = port_of(n)
+  local view = cfg.views[port + 1]
+  local p = parts[n]
+  local sizes = { 0, 128, 256 }
+  local rows = { { label = "acts as",
+    value = function()
+      if view.as == 0 then return "own size" end
+      return view.as .. (p and p.pages == 1 and " (fits)" or "")
+    end,
+    change = function(d)
+      set_as(n, sizes[util.clamp(tabutil.key(sizes, view.as) + d, 1, 3)])
+    end } }
+  if p and p.pages > 1 then
+    rows[#rows + 1] = { label = "page",
+      value = function() return p:page() .. "/" .. p.pages end,
+      change = function(d) set_page(p, util.clamp(p:page() + d, 1, p.pages)) end }
+  end
+  if port > 0 then
+    rows[#rows + 1] = { label = "page button",
+      value = function()
+        if page.clear then return "K3 to clear" end
+        if learn == port then return "press it now" end
+        local b = view.button
+        return b and b.kind .. " " .. b.num .. " ch " .. b.ch or "K3 to learn"
+      end,
+      press = function()
+        if page.clear then
+          page.clear, view.button = nil, nil
+        else
+          learn = learn ~= port and port or nil
+        end
+      end,
+      change = function() if view.button then page.clear, learn = true, nil end end }
+  end
+  return rows
+end
+
+
+local function change_fn(n, c, p, d)
+  local fns = fns_for(p)
+  if #fns == 0 then return end
+  local cur = ctl.want_end and ctl.want_end.c == c and "fader" or c.fn
+  local new = fns[util.clamp((tabutil.key(fns, cur) or 1) + d, 1, #fns)]
+  if new == cur then return end
+  -- a fader is made when its end key is pressed
+  if new == "fader" then
+    ctl.want_end = { n = n, c = c }
+  else
+    ctl.want_end = nil
+    if c.fn == "fader" then c.x2, c.y2 = nil, nil end
+    if ctl.prev[c] then play(c, 0, 0) end
+    c.fn = new
+    if new == "set" then c.value = raw(p) end
+    save_controls()
+  end
+  draw_part(n)
+end
+
+-- the end key moves along its row or column, past the first key
+local function move_end(n, c, d)
+  local part = parts[n]
+  local w, h = part and part.win_w or 16, part and part.win_h or 16
+  local x2, y2 = c.x2, c.y2
+  if y2 == c.y then
+    x2 = x2 + d
+    if x2 == c.x then x2 = x2 + d end
+    if x2 < 1 or x2 > w then return end
+  else
+    y2 = y2 + d
+    if y2 == c.y then y2 = y2 + d end
+    if y2 < 1 or y2 > h then return end
+  end
+  local _, keys = covered(n, cells { x = c.x, y = c.y, x2 = x2, y2 = y2 }, c)
+  if keys > 0 then
+    ctl.want_end = { n = n, c = c, confirm = { x2 = x2, y2 = y2, keys = keys } }
+  else
+    c.x2, c.y2 = x2, y2
+    save_controls()
+  end
+  draw_part(n)
+end
+
+-- a key is chosen by pressing it on the grid
+local function control_rows(n, page)
+  local c = ctl.sel[n]
+  if c and not tabutil.contains(list(n), c) then c, ctl.sel[n] = nil, nil end
+  page.title = "GRID " .. n .. " CONTROLS" .. (c and "  key " .. c.x .. "," .. c.y or "")
+  if not c then
+    local k = ctl.sel_key
+    if k and k.n == n then
+      return { { label = "key " .. k.x .. "," .. k.y, value = function() return "not mapped" end } }
+    end
+    return { { label = "press a key to edit" } }
+  end
+  local p = param(c.id)
+  local want = ctl.want_end and ctl.want_end.c == c and ctl.want_end
+  local rows = {
+    { label = "param", value = function() return p and tostring(p.name or c.id):sub(1, 16) or "missing" end },
+    { label = "function", value = function() return FN_NAMES[want and "fader" or c.fn] end,
+      change = function(d) change_fn(n, c, p, d) end },
+  }
+  if c.fn == "set" and p and not want then
+    rows[#rows + 1] = { label = "value", value = function() return value_text(p, c.value) end,
+      change = function(d)
+        c.value = util.clamp(c.value + d * step(p), 0, 1)
+        save_controls()
+      end }
+  end
+  if want and want.confirm then
+    -- K3 is pressed where the question is
+    if not want.confirm.shown then page.pos, want.confirm.shown = #rows + 1, true end
+    rows[#rows + 1] = { label = "replaces " .. want.confirm.keys .. (want.confirm.keys == 1 and " key" or " keys"),
+      value = function() return "K3 to go on" end,
+      press = function()
+        make_fader(n, c, want.confirm.x2, want.confirm.y2)
+        draw_part(n)
+      end }
+  elseif want then
+    rows[#rows + 1] = { label = "press the end key" }
+  elseif c.fn == "fader" then
+    rows[#rows + 1] = { label = "end key", value = function() return c.x2 .. "," .. c.y2 end,
+      change = function(d) move_end(n, c, d) end,
+      press = function()
+        ctl.want_end = { n = n, c = c }
+        draw_part(n)
+      end }
+  end
+  rows[#rows + 1] = { label = "clear", value = function() return page.clear and "K3 to clear" or "" end,
+    change = function() page.clear = true end,
+    press = function()
+      if page.clear then
+        page.clear = nil
+        clear_control(n, c)
+      end
+    end }
+  return rows
+end
+
+local function open_controls(n)
+  local page
+  open("GRID " .. n .. " CONTROLS", function() return control_rows(n, page) end)
+  page = top()
+  page.controls = n
+  -- a fader that waits for its end key is not made
+  page.on_close = function()
+    if ctl.want_end and ctl.want_end.n == n then ctl.want_end = nil end
+    draw_part(n)
+  end
+end
+
+local function view_text(n)
+  local p = parts[n]
+  if cfg.views[port_of(n) + 1].as == 0 then return "off >" end
+  if not p then return "on >" end
+  return p.pages > 1 and p:page() .. "/" .. p.pages .. " >" or "all fits >"
+end
+
+local function ask_name(default, heading, done)
+  textentry.enter(function(txt)
+    if txt then
+      done(txt)
+      save_table("presets.lua", presets)
+    end
+    mod.menu.redraw()
+  end, default, heading)
+end
+
+-- p: the preset. said: what the last press did, shown on that row.
+-- sure: the row that asks for a second press
+local function preset_rows(p, page)
+  local function index()
+    for i, q in ipairs(presets) do if q == p then return i end end
+  end
+  local function row(label, action, careful)
+    return { label = label,
+      value = function()
+        if page.sure == label then return "K3 again" end
+        return page.said == label and page.text or ""
+      end,
+      press = function()
+        if careful and page.sure ~= label then
+          page.sure, page.said = label, nil
+          return
+        end
+        page.sure, page.said = nil, label
+        action()
+      end }
+  end
+  return {
+    row("load", function() page.text = apply_preset(p) end),
+    row("save over", function()
+      local new = current_as_preset(p.name)
+      p.layout, p.parts, p.leds, p.as = new.layout, new.parts, new.leds, new.as
+      page.text = save_table("presets.lua", presets) and "saved" or "failed"
+    end, true),
+    row("rename", function()
+      page.said = nil
+      ask_name(p.name, "rename preset", function(txt)
+        p.name = free_name(txt, index())
+        page.title = p.name
+      end)
+    end),
+    row("delete", function()
+      table.remove(presets, index())
+      save_table("presets.lua", presets)
+      menu.pages[#menu.pages] = nil
+    end, true),
+  }
+end
+
+local function presets_rows()
+  local rows = { { label = "save new", press = function()
+    ask_name(nil, "preset name", function(txt)
+      presets[#presets + 1] = current_as_preset(free_name(txt))
+      local page = top()
+      if page.presets then page.pos = #presets + 1 end
+    end)
+  end } }
+  for _, p in ipairs(presets) do
+    rows[#rows + 1] = { label = p.name, value = function() return ">" end,
+      press = function()
+        local page
+        open(p.name, function() return preset_rows(p, page) end)
+        page = top()
+      end }
+  end
+  return rows
+end
+
+local function short(name) return (name:gsub("^monome ", "")) end
+
+local function share_text()
+  if not cfg.split then return "off" end
+  local t = find_target()
+  local name = t and (is_virtual(t.name) and "virtual " .. t.size or short(t.name))
+  if cfg.uses == "auto" then return "auto: " .. (name or "no 256 found") end
+  return name or "missing grid"
+end
+
+local function main_rows()
+  local rows = {
+    { label = "kollektiv", value = share_text,
+      change = function(d)
+        local names, at = { false, "auto" }, nil
+        for _, c in ipairs(split_choices()) do names[#names + 1] = c.name end
+        for i, n in ipairs(names) do if n == (cfg.split and cfg.uses) then at = i end end
+        -- the chosen grid isn't connected: it stays in the list, at the end
+        if not at then names[#names + 1] = cfg.uses; at = #names end
+        set_share(names[util.clamp(at + d, 1, #names)] or nil)
+      end },
+    { label = "layout",
+      value = function() return layout().name end,
+      change = function(d)
+        local l = layouts_of(size())
+        set_layout(l[util.clamp((tabutil.key(l, layout_now()) or 1) + d, 1, #l)])
+      end },
+    { label = "presets", value = function() return ">" end,
+      press = function()
+        open("PRESETS", presets_rows)
+        top().presets = true
+      end },
+  }
+  for n in ipairs(layout().parts) do
+    rows[#rows + 1] = { label = "grid " .. n .. " to",
+      value = function()
+        if part_cfg(n).controls then return "map controls" end
+        local p = port_of(n)
+        return p == 0 and "none" or "port " .. p
+      end,
+      change = function(d)
+        if main.turning ~= n then main.turning, main.start = n, ports_now() end
+        local at = part_cfg(n).controls and PORTS + 1 or port_of(n)
+        set_target(n, util.clamp(at + d, 0, PORTS + 1), main.start)
+      end }
+    rows[#rows + 1] = { label = "grid " .. n .. " rotate",
+      value = function() return tostring(part_cfg(n).rot * 90) end,
+      change = function(d)
+        local r = util.clamp(part_cfg(n).rot + d, 0, 3)
+        if r ~= part_cfg(n).rot then set_rotation(n, r) end
+      end }
+    rows[#rows + 1] = { label = "grid " .. n .. " leds",
+      value = function() return LED_MODES[led_cfg(n).mode] .. " >" end,
+      change = function(d) set_led(n, "mode", util.clamp(led_cfg(n).mode + d, 0, 2)) end,
+      press = function() open("GRID " .. n .. " LEDS", function() return led_rows(n) end) end }
+    if part_cfg(n).controls then
+      rows[#rows + 1] = { label = "grid " .. n .. " controls",
+        value = function() return (ctl.mapping[n] and "mapping" or "play") .. " >" end,
+        change = function(d) set_mapping(n, d > 0) end,
+        press = function() open_controls(n) end }
+    else
+    rows[#rows + 1] = { label = "grid " .. n .. " pages",
+      value = function() return view_text(n) end,
+      change = function(d)
+        local p = parts[n]
+        if p and p.pages > 1 then set_page(p, util.clamp(p:page() + d, 1, p.pages)) end
+      end,
+      press = function()
+        local page
+        open("GRID " .. n .. " PAGES", function() return view_rows(n, page) end)
+        page = top()
+      end }
+    end
+  end
+  rows[#rows + 1] = { label = "version", value = function() return VERSION end }
+  return rows
+end
+
+main = { rows = main_rows, pos = 1 }
+
+menu.init = function()
+  main.turning, learn = nil, nil
+  menu.pages, menu.shown = { main }, true
+end
+menu.deinit = function()
+  for _, page in ipairs(menu.pages) do
+    if page.on_close then page.on_close() end
+  end
+  learn, menu.shown = nil, false
+end
+
+menu.key = function(n, z)
+  if z ~= 1 or not cfg then
+    if z == 1 and n == 2 then mod.menu.exit() end
+    return
+  end
+  if n == 2 then
+    if #menu.pages <= 1 then return mod.menu.exit() end
+    local gone = menu.pages[#menu.pages]
+    menu.pages[#menu.pages], learn = nil, nil
+    if gone.on_close then gone.on_close() end
+    mod.menu.redraw()
+  elseif n == 3 then
+    local page = top()
+    local row = page.rows()[page.pos]
+    if row and row.press then
+      row.press()
+      save_config()
+      -- the name entry has the screen now, and draws the menu when it is done
+      if not (row.label == "save new" or row.label == "rename") then mod.menu.redraw() end
+    end
+  end
+end
+
+menu.enc = function(n, d)
+  if not cfg or d == 0 then return end
+  local page = top()
+  if n == 2 then
+    page.turning, page.sure, page.said, page.clear, learn = nil, nil, nil, nil, nil
+    page.pos = util.clamp(page.pos + (page == main and d or (d > 0 and 1 or -1)), 1, #page.rows())
+  elseif n == 3 then
+    local row = page.rows()[page.pos]
+    if row and row.change then
+      row.change(d > 0 and 1 or -1)
+      page.pos = util.clamp(page.pos, 1, #page.rows())
+      save_config()
+    end
+  end
+  mod.menu.redraw()
+end
+
+menu.redraw = function()
+  screen.clear()
+  if not cfg then
+    screen.level(15)
+    screen.move(64, 32)
+    screen.text_center("restart norns first")
+    screen.update()
+    return
+  end
+  local page = top()
+  local rows = page.rows()
+  page.pos = util.clamp(page.pos, 1, #rows)
+  local function line(i, row, selected)
+    screen.level(selected and 15 or 4)
+    screen.move(0, 10 * i)
+    screen.text(row.label:sub(1, 22))
+    if row.value then
+      screen.move(127, 10 * i)
+      screen.text_right(row.value())
+    end
+  end
+  if page.title then
+    screen.level(4)
+    screen.move(0, 10)
+    screen.text(page.title:sub(1, 26))
+    -- four rows fit below the title
+    local first = util.clamp(page.pos - 1, 1, math.max(1, #rows - 3))
+    for i = first, math.min(first + 3, #rows) do line(i - first + 3, rows[i], i == page.pos) end
+  else
+    for i = 1, 6 do
+      local row = rows[page.pos + i - 3]
+      if row then line(i, row, i == 3) end
+    end
+  end
+  screen.update()
+end
+
+mod.menu.register(NAME, menu)
+
+-- for the tests
+return { menu = menu, main = main, leds = grid_leds, parts = function() return parts end,
+  config = function() return cfg end, presets = function() return presets end,
+  ctl = ctl, draw = draw_all, set_now = function(f) now = f end }

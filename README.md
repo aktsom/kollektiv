@@ -1,0 +1,148 @@
+# kollektiv
+
+A norns mod that splits one monome 256 or 128 into separate grids. Each part shows up
+in norns as a grid of its own, with its own keys, LEDs, size and rotation, so a
+script can use one part and a mod such as sidvagn another. A part can also map
+controls: its keys then change params of the script that is running.
+
+## Install
+
+In maiden: `;install https://github.com/aktsom/kollektiv`. Or copy the `kollektiv` folder to `dust/code` (the folder must keep this name).
+Turn it on in SYSTEM > MODS (E3 to the right) and restart norns.
+
+## Settings
+
+SYSTEM > MODS > KOLLEKTIV, K3 to enter. E2 scrolls, E3 changes, K3 opens
+a row with >, K2 goes back. Changes work at once and are remembered. Every layout
+keeps its own ports and rotation.
+
+| setting | what it does |
+| --- | --- |
+| kollektiv | which connected grid is split, or off, see below |
+| layout | for a 256: 2x128 top/bottom, 2x128 left/right, 128 + 2x64, 4x64, whole. For a 128: 2x64, whole |
+| presets | save and load the whole setup, see below |
+| grid N to | the norns grid port of this grid, none, or map controls |
+| grid N rotate | 0, 90, 180, 270 |
+| grid N leds | how brightness is shown, see below. E3 changes the mode, K3 opens the page |
+| grid N pages | for scripts that are too big for the grid, see below. E3 changes the page, K3 opens the settings |
+| grid N controls | for a grid that maps controls: E3 turns mapping on and off, K3 opens the controls page |
+
+**whole** is one grid the size of the real one. It keeps the LED settings and pages of
+kollektiv, and a whole grid can map controls.
+
+## Which grid
+
+**kollektiv** is `auto` at first: the first 256 is split, and a 128 stays whole because
+most scripts want it that way. Turn E3 to `off` to get the whole grid back without a
+restart. Turn it the other way to choose another grid, or a 128 to split it into two 64s.
+The choice is remembered by serial number. `missing grid` means that the chosen grid
+is not connected.
+
+In Verdandi (norns on a computer) the virtual grid can be split too. `auto` takes a real
+256 first, and a virtual 256 when there is no real one.
+
+## LEDs
+
+Scripts draw with 16 levels (0 is off). Set this for each grid to fit your
+hardware. The LED settings follow the script: a script keeps them in every layout and
+when two grids swap ports. They are kept for each real grid.
+
+- **off**: all levels go straight through. For grids with 16 steps.
+- **4-step**: for the 2011 grids, which show off and three steps. low, mid and
+  high each begin at a level you choose, and end where the next one begins.
+  They start as 1-4, 5-11 and 12-15.
+- **mono**: for grids that only have on and off. LEDs are on from the level you
+  choose. This mode has not been tried on a real monobright grid.
+
+## Pages
+
+A 64 only shows the left half of a script that is made for a 128. With pages it can
+show all of it, one piece at a time. K3 on **grid N pages** opens the settings:
+
+- **acts as**: the size the script is told, 128 or 256. A 64 gets 2 or 4 pages, a 128
+  that acts as a 256 gets 2. Pages are counted from left to right, then down.
+- **page**: the page you see.
+- **page button**: press K3 and then a button on a midi controller. It shows the next
+  page, and the first one after the last. To remove it, turn E3 and press K3. Scripts
+  still get the button too. One button can be used for several grids.
+
+The setting follows the script. On a grid that is big enough it does nothing. A key that
+you hold stays held when the page changes, so you can hold one on page 1 and press
+another one on page 2.
+
+## Map controls
+
+New in 0.6.0, and not tried on a real grid yet. Splitting, LEDs, pages and presets are tested on a 2011 256.
+
+Set **grid N to** to `map controls`. Scripts don't see that grid any more: each key
+changes a param of the script that is running. norns' own midi mapping works as
+before. The mappings are saved for each script, and for each layout and grid.
+
+To map:
+
+1. Turn **grid N controls** to `mapping`. Empty keys on the grid glow low. Keys
+   change nothing while mapping, and other grids keep playing.
+2. Go to PARAMS. Mapping stays on.
+3. Press a key on the grid. It blinks.
+4. Turn a param (press K3 for an on/off or a trigger). The key is mapped.
+   Repeat for more keys.
+5. Turn **grid N controls** back to `play`. Mapping is also off after a restart.
+
+A param that the script changes by itself is never mapped by mistake. Only a turn
+by hand counts.
+
+The function is chosen from the param:
+
+| param | function |
+| --- | --- |
+| on/off | toggle (momentary ones: hold) |
+| trigger | trigger |
+| options | next value |
+| number | set value: the value it had when it was mapped |
+
+**Faders**: hold one key and press another in the same row or column. The first key is the
+low end. Faders can go across or up and down, from 2 keys to the whole width or height.
+They turn with the grid.
+
+**The controls page** (K3 on **grid N controls**) opens on the last key that was
+mapped. Press a key on the grid to choose another one. Keys don't play while the page
+is on the screen.
+
+- **function**: toggle, hold, trigger, next value, set value or fader. For fader,
+  press the end key on the grid: its row and column glow. Leaving the page stops it.
+  If the fader covers other controls, it asks first.
+- **value**: what set value sets.
+- **end key**: makes a fader longer or shorter. K3: press a new end key.
+- **clear**: turn E3, then K3.
+
+**LEDs**: while playing, a key shows the state of its param: on is bright, off is low,
+and a fader is lit up to its value. While mapping, steady keys are switches (toggle
+bright, hold mid), slow blinking keys are presses (trigger bright, next value mid, set
+value low), and fast blinking keys are faders. The grid's LED mode sets the levels. On
+mono, keys that are off and keys that only fire are dark, and while mapping only steady,
+slow and fast are shown.
+
+## Presets
+
+A preset has the layout, the ports (map controls too), the rotation, the LED settings
+and what the grids act as. Choose
+**save new** and type a name. K3 on a preset opens load, save over, rename and
+delete. Save over and delete ask for a second K3. A preset for a 256 can't be loaded on a
+128, or the other way round.
+
+## Good to know
+
+- A script keeps its picture when the layout changes and its grid keeps the same
+  size. Load the script again if the size changes, or after you turn it on or
+  off: many scripts and mods only look for grids when a script starts.
+- Another grid on a port that kollektiv needs moves to the next free port, and
+  gets its own port back when kollektiv is off.
+- Changes made to the parts in SYSTEM > DEVICES last until the next restart.
+- A script can't change the overall brightness (intensity) of its part, because
+  the hardware only has one setting for the whole grid.
+- Only one grid is split at a time. Do not use it together with the combiner mod.
+- Sending a part to a program on a PC is not in this version yet.
+
+## Tests
+
+`lua5.3 test/run.lua <norns>/lua <sidvagn folder>`, run from this folder.
