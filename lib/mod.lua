@@ -11,7 +11,7 @@ local mod = require 'core/mods'
 local tabutil = require 'tabutil'
 local textentry = require 'textentry'
 
-local VERSION = "0.6.4"
+local VERSION = "0.6.6"
 local NAME = mod.this_name or "kollektiv"
 local PORTS = 4       -- norns has four grid ports
 local FIRST_ID = 9000 -- device ids of the parts (real devices count from 1)
@@ -23,8 +23,15 @@ local LAYOUTS = {
     parts = { {x=1, y=1, w=16, h=8}, {x=1, y=9, w=16, h=8} } },
   { id = "2x128lr", name = "2x128 left/right",
     parts = { {x=1, y=1, w=8, h=16, rot=1}, {x=9, y=1, w=8, h=16, rot=1} } },
-  { id = "128+2x64", name = "128 + 2x64",
+  { id = "128+2x64", name = "128 top + 2x64",
     parts = { {x=1, y=1, w=16, h=8}, {x=1, y=9, w=8, h=8}, {x=9, y=9, w=8, h=8} } },
+  { id = "2x64+128", name = "128 bottom + 2x64",
+    parts = { {x=1, y=9, w=16, h=8}, {x=1, y=1, w=8, h=8}, {x=9, y=1, w=8, h=8} } },
+  -- the 128 stands up, as in 2x128 left/right
+  { id = "128l+2x64", name = "128 left + 2x64",
+    parts = { {x=1, y=1, w=8, h=16, rot=1}, {x=9, y=1, w=8, h=8}, {x=9, y=9, w=8, h=8} } },
+  { id = "128r+2x64", name = "128 right + 2x64",
+    parts = { {x=9, y=1, w=8, h=16, rot=1}, {x=1, y=1, w=8, h=8}, {x=1, y=9, w=8, h=8} } },
   { id = "4x64", name = "4x64",
     parts = { {x=1, y=1, w=8, h=8}, {x=9, y=1, w=8, h=8},
               {x=1, y=9, w=8, h=8}, {x=9, y=9, w=8, h=8} } },
@@ -62,6 +69,53 @@ local learn          -- the port whose page button is being learned
 local resuming = false
 local orig = {}      -- the norns functions that are wrapped
 local menu = { pages = {}, shown = false }
+
+-- a log of what happens to the grids, in data/kollektiv/log.txt. it keeps the
+-- last 500 lines or so, to find out what a system does (the Verdandi plug-in
+-- has no maiden)
+local log_count = 0
+local function klog(...)
+  local ok, err = pcall(function(...)
+    local dir = _path.data .. "kollektiv"
+    local file = dir .. "/log.txt"
+    if log_count == 0 then util.make_dir(dir) end
+    local got, t = pcall(util.time)
+    if not got then t = os.clock() end
+    local words = {}
+    for i = 1, select("#", ...) do words[#words + 1] = tostring((select(i, ...))) end
+    local line = os.date("%H:%M:%S") .. string.format(".%02d", math.floor((t % 1) * 100)) .. "  " .. table.concat(words, " ")
+    -- the oldest half goes when the file gets long
+    if log_count >= 1000 then
+      local keep = {}
+      local f = io.open(file, "r")
+      if f then
+        for l in f:lines() do keep[#keep + 1] = l end
+        f:close()
+      end
+      local f2 = io.open(file, "w")
+      if f2 then
+        for i = math.max(1, #keep - 499), #keep do f2:write(keep[i], "\n") end
+        f2:close()
+      end
+      log_count = 500
+    end
+    local f = io.open(file, "a")
+    if not f then return end
+    f:write(line, "\n")
+    f:close()
+    log_count = log_count + 1
+  end, ...)
+  if not ok then print("kollektiv: log: " .. tostring(err)) end
+end
+
+local function ports_text()
+  local t = {}
+  for i = 1, 4 do
+    local v = grid.vports[i]
+    t[i] = i .. "=" .. tostring(v.name) .. (v.device and "" or "(-)")
+  end
+  return table.concat(t, " ")
+end
 
 ---------------------------------------------------------------- settings
 
@@ -1048,6 +1102,7 @@ end
 
 -- the virtual grid of Verdandi is closed: it must not keep a port
 local function forget(name)
+  klog("virtual grid closed", name)
   local found = false
   for i = 1, PORTS do
     if grid.vports[i].name == name then grid.vports[i].name, found = "none", true end
@@ -1086,6 +1141,7 @@ local function claim_ports()
     end
   end
   orig.update_devices()
+  klog("ports claimed:", ports_text())
   -- a grid that was moved to a port nobody uses would keep its old picture
   for _, d in pairs(grid.devices) do
     for _, nm in ipairs(moved) do
@@ -1175,11 +1231,13 @@ local function start_split(id, serial, name, dev, pictures)
   dark()
   make_parts(pictures)
   print("kollektiv: " .. src.name .. " is split, " .. layout().name)
+  klog("split", id, src.name, layout().id)
 end
 
 -- gone: the grid was unplugged, so nothing may be written to it
 local function end_split(gone)
   if not src then return end
+  klog("split ends", src.id, src.name, gone and "(unplugged)" or "")
   src.gone = gone
   drop_parts()
   if not gone then dark() end
@@ -1193,8 +1251,11 @@ end
 -- split the grid that the settings ask for, and only that one
 local function update_split(pictures)
   local target = cfg.split and find_target() or nil
+  klog("update: wanted", cfg.split and cfg.uses or "off", "target", target and (target.id .. " " .. tostring(target.name)) or "none",
+    "split now", src and src.id or "none")
   if src and target ~= src then
     local s = end_split(false)
+    klog("whole grid back to norns", s.id, s.name)
     orig.add(s.id, s.serial, s.plain_name, s.dev)
     -- scripts look at port 1: a whole grid must not end up behind an empty one
     if not target and grid.vports[1].name == "none" then
@@ -1205,6 +1266,7 @@ local function update_split(pictures)
       orig.update_devices()
       announce("add", grid.devices[s.id])
     end
+    klog("ports:", ports_text())
   end
   if target and not src then
     local d = grid.devices[target.id]
@@ -1218,9 +1280,42 @@ end
 -- uses: nil turns the split off
 local function set_share(uses)
   if uses == (cfg.split and cfg.uses or nil) then return end
+  klog("menu: kollektiv set to", uses or "off")
   cfg.split = uses ~= nil
   cfg.uses = uses or cfg.uses
   update_split()
+end
+
+-- a grid that was just added is split when it has stayed for a moment. the
+-- Verdandi plug-in drops a grid that is written to right after it was added,
+-- and finds it again half a second later, again and again
+local SPLIT_WAIT = 0.5
+local pending = nil
+
+local function split_pending()
+  local p = pending
+  pending = nil
+  if not p then return end
+  if cfg.split and not src and wanted(p.name .. " " .. p.serial, split_size(p.name, p.dev)) then
+    klog("steady, split now", p.id)
+    start_split(p.id, p.serial, p.name, p.dev)
+  else
+    orig.add(p.id, p.serial, p.name, p.dev)
+  end
+  redraw_menu()
+end
+
+local function wait_for(p)
+  pending = p
+  local ok = clock and clock.run and pcall(clock.run, function()
+    clock.sleep(SPLIT_WAIT)
+    if pending == p then
+      local fine, err = pcall(split_pending)
+      if not fine then print("kollektiv: " .. tostring(err)) end
+    end
+  end)
+  -- with no clock it can't wait
+  if not ok then split_pending() end
 end
 
 ---------------------------------------------------------------- changes in the menu
@@ -1466,19 +1561,27 @@ local function install()
   -- the open menu shows the change at once
   local function add(id, serial, name, dev)
     local keys = split_size(name, dev)
-    if cfg.split and not src and keys and wanted(name .. " " .. serial, keys) then
-      start_split(id, serial, name, dev)
+    if cfg.split and not src and keys and wanted(name .. " " .. serial, keys) and not pending then
+      klog("waiting for the grid to stay", id)
+      wait_for({ id = id, serial = serial, name = name, dev = dev })
     else
       orig.add(id, serial, name, dev)
     end
   end
 
-  _norns.grid.add = function(...)
-    add(...)
+  _norns.grid.add = function(id, serial, name, dev)
+    klog("grid added", id, serial, name)
+    add(id, serial, name, dev)
     redraw_menu()
   end
 
   local function remove(id)
+    if pending and pending.id == id then
+      -- it went before it was split: nothing was added, so nothing is removed
+      klog("gone before it was split", id)
+      pending = nil
+      return
+    end
     if src and id == src.id then
       -- another grid that fits the setting takes over at once, with the
       -- pictures of the scripts, so they don't have to be loaded again
@@ -1499,6 +1602,8 @@ local function install()
   end
 
   _norns.grid.remove = function(id)
+    local g = grid.devices[id]
+    klog("grid removed", id, g and g.name or (src and src.id == id and src.name) or "?")
     remove(id)
     redraw_menu()
   end
@@ -1509,6 +1614,7 @@ local function install()
     if resuming then
       resuming = false
       override = {}
+      klog("norns read its saved ports:", ports_text())
       if src then return claim_ports() end
     end
     return orig.update_devices()
@@ -1538,6 +1644,7 @@ local function install()
 end
 
 mod.hook.register("system_post_startup", "kollektiv start", function()
+  klog("---- kollektiv " .. VERSION .. " starts, platform " .. tostring(os.getenv("NORNS_PLATFORM") or "norns"))
   cfg = load_config()
   presets = load_presets()
   install()
@@ -1549,6 +1656,8 @@ end)
 -- the mappings of the script that is loaded now
 mod.hook.register("script_post_init", "kollektiv controls", function()
   if not cfg then return end
+  -- norns stopped the clock of a grid that was waiting when the script changed
+  if pending then wait_for(pending) end
   load_controls()
   start_ticks()
   draw_all()
@@ -2092,4 +2201,5 @@ mod.menu.register(NAME, menu)
 -- for the tests
 return { menu = menu, main = main, leds = grid_leds, parts = function() return parts end,
   config = function() return cfg end, presets = function() return presets end,
-  ctl = ctl, draw = draw_all, set_now = function(f) now = f end }
+  ctl = ctl, draw = draw_all, set_now = function(f) now = f end,
+  pending = function() return pending end }

@@ -77,6 +77,28 @@ check("the 256 is hidden", grid.devices[1]==nil)
 local g1, g2, g3 = grid.connect(1), grid.connect(2), grid.connect(3)
 check("sizes", g1.cols==16 and g1.rows==8 and g2.cols==16 and g2.rows==8 and g3.cols==16)
 
+-- a grid that comes and goes, as in the Verdandi plug-in: it is split when it stays
+do
+  local cos = {}
+  clock = { run = function(f) cos[#cos + 1] = coroutine.create(f) return #cos end, sleep = function() coroutine.yield() end }
+  local function tick() for _, co in ipairs(cos) do if coroutine.status(co) ~= "dead" then assert(coroutine.resume(co)) end end end
+  check("split before", names():find("^kollektiv 1|kollektiv 2|"), names())
+  unplug(1,A); check("unplugged", not names():find("kollektiv") and grid.devices[1]==nil, names())
+  local sent, rot = A.sent, A.rot; A.rot = 3
+  plug(1, A, "m256", "monome 256")
+  check("not split at once", M.pending() and M.pending().id==1 and not names():find("kollektiv") and A.sent==sent and A.rot==3 and grid.devices[1]==nil, names())
+  unplug(1,A); check("gone before it was split: nothing happens", M.pending()==nil and grid.devices[1]==nil)
+  tick(); check("its wait ends without a split", not names():find("kollektiv"))
+  plug(1, A, "m256", "monome 256"); tick(); tick()
+  check("split when it stayed", M.pending()==nil and names():find("^kollektiv 1|kollektiv 2|") and A.rot==0, names())
+  -- a script change stops every clock: the wait starts again then
+  unplug(1,A); plug(1, A, "m256", "monome 256"); cos = {}; hooks.script_post_init(); tick(); tick()
+  check("waits again after a script change", names():find("^kollektiv 1|kollektiv 2|"), names())
+  clock = nil
+end
+
+check("sizes again", g1.cols==16 and g1.rows==8 and g2.cols==16 and names()=="kollektiv 1|kollektiv 2|"..N128.."|none", names())
+
 -- keys
 local ev = {}
 local function rec(n) return function(x,y,z) ev[#ev+1]=n..":"..x..","..y..","..z end end
@@ -224,7 +246,14 @@ check("told the script", adds==2 and removes==2)
 check("picture kept in the new layout", lit(A)==128 and at(A,1,1)==9 and at(A,9,1)==0, lit(A))
 check("held key let go (layout)", last()=="1:2,2,0", last()); key(1,2,2,0)
 g1:all(6); g1:refresh(); local ok=true for y=1,16 do for x=1,16 do if (at(A,x,y)==6)~=(x<=8) then ok=false end end end check("left half", ok)
-turn("layout",1); check("3 parts", val("grid 3 to")=="port 3" and names()=="kollektiv 1|kollektiv 2|kollektiv 3|"..N128, names())
+turn("layout",1); check("3 parts", val("layout")=="128 top + 2x64" and val("grid 3 to")=="port 3" and names()=="kollektiv 1|kollektiv 2|kollektiv 3|"..N128, names())
+g1:all(0); g1:refresh(); g1:led(1,1,9); g1:refresh(); check("128 on top", at(A,1,1)==9 and g1.cols==16 and g1.rows==8)
+turn("layout",1); check("128 bottom", val("layout")=="128 bottom + 2x64" and g1.cols==16 and g1.rows==8 and g2.cols==8)
+g1:all(0); g1:refresh(); g1:led(1,1,9); g1:refresh(); g2:all(0); g2:led(1,1,7); g2:refresh(); check("128 at the bottom, 64s on top", at(A,1,9)==9 and at(A,1,1)==7, at(A,1,9))
+turn("layout",1); check("128 left", val("layout")=="128 left + 2x64" and g1.cols==16 and g1.rows==8 and g2.cols==8)
+g1:all(0); g1:refresh(); g1:led(1,8,9); g1:refresh(); g2:all(0); g2:led(1,1,7); g2:refresh(); check("128 stands on the left", at(A,8,16)==9 and at(A,9,1)==7 and lit(A)==2, lit(A))
+turn("layout",1); check("128 right", val("layout")=="128 right + 2x64")
+g1:all(0); g1:refresh(); g1:led(1,8,9); g1:refresh(); g2:all(0); g2:led(1,1,7); g2:refresh(); check("128 stands on the right", at(A,16,16)==9 and at(A,1,1)==7 and lit(A)==2, lit(A))
 turn("layout",1); check("4 parts, 128 has no port", names()=="kollektiv 1|kollektiv 2|kollektiv 3|kollektiv 4", names())
 check("unplug a grid without port", pcall(unplug,2,B)); check("gone", grid.devices[2]==nil); plug(2,B,"m128","monome 128")
 key(1,9,9,1); check("part 4 key", true); key(1,9,9,0)
@@ -348,7 +377,7 @@ turn("kollektiv",-1,2); check("leds of the 256 are back", val("grid 2 leds")=="4
 g2.key=rec(2)
 local adds2=0; grid.add=function() adds2=adds2+1 end
 local function cc(id,n,v) _norns.midi.event(id,{0xb0,n,v}) end
-turn("layout",1,3); check("4x64", val("layout")=="4x64" and g2.cols==8)
+turn("layout",1,6); check("4x64", val("layout")=="4x64" and g2.cols==8)
 turn("grid 2 pages",0); press(); check("page menu", page()=="GRID 2 PAGES acts as own size page button K3 to learn", page())
 menu.enc(3,1); check("acts as a 128", g2.cols==16 and g2.rows==8 and adds2>0 and page()=="GRID 2 PAGES acts as 128 page 1/2 page button K3 to learn", page())
 for x=1,16 do for y=1,8 do g2:led(x,y,x) end end; g2:refresh()
@@ -377,7 +406,7 @@ g2:all(0); g2:led(9,9,15); g2:refresh(); cc(1,44,127); cc(1,44,127); check("page
 -- the size stays when the layout changes, and the setting follows the port
 turn("grid 2 pages",0); press(); menu.enc(3,-1); home(); g2:all(0); g2:led(12,3,10); g2:refresh(); adds2=0
 turn("layout",-1,9); check("same picture on a whole 128", at(A,12,11)==10 and val("grid 2 pages")=="all fits >" and g2.cols==16, val("grid 2 pages"))
-turn("layout",1,3); turn("grid 2 to",-1); check("swapped: pages follow", val("grid 1 pages")=="1/2 >" and g2.cols==16 and g1.cols==8, val("grid 1 pages")); turn("grid 2 to",1)
+turn("layout",1,6); turn("grid 2 to",-1); check("swapped: pages follow", val("grid 1 pages")=="1/2 >" and g2.cols==16 and g1.cols==8, val("grid 1 pages")); turn("grid 2 to",1)
 presets_page(); press(); entry.cb("paged"); home(); turn("grid 2 pages",0); press(); menu.enc(3,-1); check("own size again", g2.cols==8 and page()=="GRID 2 PAGES acts as own size page button cc 44 ch 1", page())
 presets_page(); sel(2); press(2); check("preset has the pages", g2.cols==16 and M.config().views[3].as==128); sel(4); press(2); home()
 turn("grid 2 pages",0); press(); menu.enc(2,1); menu.enc(2,1); 
@@ -529,7 +558,7 @@ do
   turn("grid 2 to",-1,3); check("back to port 2", val("grid 2 to")=="port 2" and names():find("^kollektiv 1|kollektiv 2|") and grid.devices[9002], names())
   ev={}; key(5,1,9,1); check("keys go to the script again", last()=="2:1,1,1", last()); key(5,1,9,0)
   -- whole layout
-  turn("layout",1,4); check("whole", val("layout")=="whole" and g1.cols==16 and g1.rows==16 and not row("grid 2 to"), val("layout"))
+  turn("layout",1,7); check("whole", val("layout")=="whole" and g1.cols==16 and g1.rows==16 and not row("grid 2 to"), val("layout"))
   g1:all(0); g1:led(16,16,11); g1:refresh(); check("whole leds", at(A,16,16)==11 and lit(A)==1)
   turn("grid 1 to",1,5); check("a whole 256 of controls", val("grid 1 to")=="map controls")
   mapping(true,1); key(5,1,1,1); key(5,1,16,1); key(5,1,16,0); key(5,1,1,0); params:delta("steps",1)
@@ -537,6 +566,14 @@ do
   mapping(false,1); key(5,1,16,1); key(5,1,16,0); check("plays", params:get("steps")==16)
   turn("grid 1 to",-1,4); turn("layout",-1,9); check("as before", names():find("^kollektiv 1|kollektiv 2|"), names())
   params = nil; norns.pmap = nil
+end
+
+-- the log
+do
+  local f = io.open(TMP.."/kollektiv/log.txt"); local text = f and f:read("a") or ""; if f then f:close() end
+  check("log written", text:find("grid added") and text:find("split ") and text:find("ports claimed:") and text:find("menu: kollektiv set to"), #text)
+  local n = 0 for _ in text:gmatch("\n") do n = n + 1 end
+  check("log stays short", n <= 1000, n)
 end
 
 -- sidvagn's own port code

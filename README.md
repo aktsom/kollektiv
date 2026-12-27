@@ -19,7 +19,7 @@ keeps its own ports and rotation.
 | setting | what it does |
 | --- | --- |
 | kollektiv | which connected grid is split, or off, see below |
-| layout | for a 256: 2x128 top/bottom, 2x128 left/right, 128 + 2x64, 4x64, whole. For a 128: 2x64, whole |
+| layout | for a 256: 2x128 top/bottom, 2x128 left/right, 128 top, bottom, left or right + 2x64, 4x64, whole. For a 128: 2x64, whole |
 | presets | save and load the whole setup, see below |
 | grid N to | the norns grid port of this grid, none, or map controls |
 | grid N rotate | 0, 90, 180, 270 |
@@ -134,6 +134,19 @@ bright, momentary mid), slow blinking keys are presses (trigger bright, next val
 value low), and fast blinking keys are faders. The grid's LED mode sets the levels. On
 mono, keys that are off and keys that only fire are dark, and while mapping only steady,
 slow and fast are shown.
+
+## When a grid is plugged in
+
+kollektiv splits a grid half a second after it is plugged in, and only if it is still there.
+The Verdandi plug-in drops a grid that is used right after it was found, so splitting at once
+made it come and go every half second.
+
+## The log
+
+kollektiv writes what happens to the grids in `data/kollektiv/log.txt`: grids that come and
+go, when it splits or ends a split, and the ports it gives. It keeps about the last 500
+lines. Open it with a text editor when something with the grids looks wrong, for example
+in the Verdandi plug-in, which has no maiden.
 
 ## Presets
 
