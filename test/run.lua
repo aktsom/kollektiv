@@ -431,6 +431,9 @@ do
   local fired = 0; params:set_action("go", function() fired = fired + 1 end)
   params:add_binary("gate", "gate", "momentary", 0)
   params:add_number("steps", "steps", 1, 16, 4)
+  params:add_group("fx", "fx", 2)
+  params:add_number("fx_amt", "fx amt", 0, 10, 0)
+  params:add_option("fx_route", "fx route", { "off", "output 1", "output 2" }, 1)
   -- two params with one id, as orgnwrms has: the second is the one lookup finds
   local resets = { a = 0, b = 0 }
   params:add { id = "reset", type = "binary", behavior = "trigger", action = function() resets.a = resets.a + 1 end }
@@ -447,7 +450,8 @@ do
   local function go(label) local t=menu.pages[#menu.pages] for i,r in ipairs(t.rows()) do if r.label==label then t.pos=i return true end end end
   local function controls_page(n) home(); turn("grid "..(n or 2).." controls",0); press() end
   local function mapping(on, n) controls_page(n); if not on and not M.ctl.mapping[n or 2] then home() return end
-    if on and M.ctl.sel[n or 2] then menu.key(2,1) end; check("row "..(on and "start" or "stop"), go(on and "start mapping" or "stop mapping")); press(); home() end
+    if on then if M.ctl.sel[n or 2] then menu.key(2,1) end; check("row start", go("start mapping")) end
+    press(); home() end
   home(); menu.init()
   check("before: grid 2 on port 2", val("grid 2 to")=="port 2")
   turn("grid 2 to",1,3); check("map controls", val("grid 2 to")=="map controls" and grid.devices[9002]==nil and not names():find("kollektiv 2"), names())
@@ -458,7 +462,7 @@ do
   g2.key=rec(2); local n=#ev; key(5,1,9,1); key(5,1,9,0); check("no keys reach a script", #ev==n)
   -- map mode
   controls_page(); check("start view", page()=="GRID 2 CONTROLS start mapping K3 edit a key press it", page())
-  go("start mapping"); press(); check("mapping view", page()=="MAPPING GRID 2 press a key, then turn a param in PARAMS stop mapping K3" and menu.pages[#menu.pages].mark, page()); home()
+  go("start mapping"); press(); check("mapping view", page()=="MAPPING GRID 2 press a key next to it: step pair further on: fader K3 stop mapping" and menu.pages[#menu.pages].mark, page()); home()
   blink(OFF_FAST); check("mapping: empty keys glow", val("grid 2 controls")=="MAPPING" and bottom(4)==128, bottom(4))
   k(1,1); blink(ON_FAST); check("waiting key blinks", at(A,1,9)==15); blink(OFF_FAST); check("and off", at(A,1,9)==0)
   params:set("cutoff", 500); check("a script change maps nothing", #list()==0)
@@ -477,11 +481,14 @@ do
   check("fader waits", M.ctl.waiting and M.ctl.waiting.x2==8); blink(ON_FAST); local ok=true for x=1,8 do if at(A,x,11)~=15 then ok=false end end check("its keys blink", ok)
   params:delta("level",1); check("fader mapped", fn_at(1,3)=="fader" and select(2,fn_at(1,3)).x2==8); blink(ON_FAST); check("fader fast", at(A,5,11)==15); blink(OFF_FAST); check("fader off phase", at(A,5,11)==0)
   -- a fader from a mapped key, up a column: the first key is the low end
-  k(6,8); params:delta("steps",1); key(5,6,16,1); key(5,6,13,1); key(5,6,13,0); key(5,6,16,0)
+  k(6,8); k(6,5); params:delta("steps",1)
   local _, f = fn_at(6,8); check("vertical fader", f and f.fn=="fader" and f.x2==6 and f.y2==5 and #list()==8, #list())
   local before = params:get("level"); params:delta("cutoff",1); check("waiting ends after mapping", #list()==8 and params:get("level")==before)
+  -- pressing keys never changes a mapped fader
+  k(1,3); k(5,3); local _, lf = fn_at(1,3); check("a mapped fader keeps its length", lf and lf.x2==8 and M.ctl.waiting and M.ctl.waiting.c==lf and M.ctl.waiting.x2==8, lf and lf.x2)
+  M.ctl.waiting = nil; M.ctl.sel[2] = f
   -- play
-  controls_page(); go("stop mapping"); press(); check("after mapping: the last mapped key", page():find("^GRID 2  key 6,8 param steps function fader"), page()); home()
+  controls_page(); menu.enc(2,1); press(); check("after mapping: the last mapped key", page():find("^GRID 2  key 6,8 param steps function fader"), page()); home()
   blink(0)
   check("play mode", val("grid 2 controls")==">" and not M.ctl.mapping[2])
   params:set("loop",0); k(2,1); check("toggle on", params:get("loop")==1 and at(A,2,9)==15)
@@ -518,10 +525,10 @@ do
   k(1,1); go("value"); check("set value row", page():find("value") and page():find("hz"), page())
   local v=select(2,fn_at(1,1)).value; menu.enc(3,1); check("value changes", select(2,fn_at(1,1)).value>v)
   -- change to a fader: then the end key
-  go("function"); menu.enc(3,1); press(); check("asks for the end key", page():find("param cutoff function fader press the end key") and fn_at(1,1)=="set", page())
+  go("function"); menu.enc(3,1); menu.enc(3,1); press(); check("asks for the end key", page():find("param cutoff function fader press the end key") and fn_at(1,1)=="set", page())
   blink(OFF_FAST); check("row and column glow", at(A,9,9)==9 and at(A,1,16)==9 and at(A,2,9)==4, at(A,9,9))
   home(); check("leaving cancels", fn_at(1,1)=="set" and M.ctl.want_end==nil)
-  controls_page(); k(1,1); go("function"); menu.enc(3,1); press(); k(3,2); check("not in line: ignored", M.ctl.want_end)
+  controls_page(); k(1,1); go("function"); menu.enc(3,1); menu.enc(3,1); press(); k(3,2); check("not in line: ignored", M.ctl.want_end)
   k(3,1); check("covers keys: asks", page():find("replaces 2 keys K3 to go on") and fn_at(2,1)=="hold", page())
   press(); check("fader made", fn_at(1,1)=="fader" and not fn_at(2,1) and not fn_at(3,1) and #list()==6, #list())
   check("length row", page():find("length 3 keys") and menu.pages[#menu.pages].rows()[menu.pages[#menu.pages].pos].label=="length", page())
@@ -542,13 +549,77 @@ do
   params:set_raw("cutoff",0); M.draw(); check("below: first only", at(A,1,9)==15 and at(A,2,9)==4)
   -- the range is saved, and a new fader starts with the full range
   M.ctl.maps={}; hooks.script_post_init(); c1=select(2,fn_at(1,1)); check("range is saved", c1 and math.abs(c1.hi-0.8)<0.001)
-  controls_page(); k(1,1); go("function"); menu.enc(3,-1); press(); check("back from fader keeps the first key", fn_at(1,1)=="set" and select(2,fn_at(1,1)).x2==nil and select(2,fn_at(1,1)).hi==nil)
+  controls_page(); k(1,1); go("function"); menu.enc(3,-1); menu.enc(3,-1); press(); check("back from fader keeps the first key", fn_at(1,1)=="set" and select(2,fn_at(1,1)).x2==nil and select(2,fn_at(1,1)).hi==nil)
   go("clear"); check("clear shows K3", page():find("clear K3$"), page()); press(); check("one K3 does not clear", #list()==6 and page():find("clear K3 again to clear"), page())
   go("function"); go("clear"); menu.enc(2,-1); menu.enc(2,1); check("E2 away stops it", page():find("clear K3$"), page()); press(); press(); check("cleared", #list()==5 and page():find("^GRID 2 CONTROLS start mapping"), page())
   home()
+  -- guided mapping: choose the param on the page
+  controls_page(); if M.ctl.sel[2] then menu.key(2,1) end; go("start mapping"); press()
+  local function has(label) local t=menu.pages[#menu.pages] for _,r in ipairs(t.rows()) do if r.label==label then return true end end end
+  k(10,6); check("one key waits", page():find("^MAP key 10,6") and has("> fx"), page())
+  check("groups hide their params", not has("fx amt"))
+  go("> fx"); press(); check("inside the group", page():find("fx amt 0") and page():find("fx route off"), page())
+  menu.key(2,1); check("K2: out of the group", page():find("> fx") and M.ctl.waiting, page())
+  go("> fx"); press(); go("fx route"); press(); local _, gc = fn_at(10,6)
+  check("mapped from the list", gc and gc.fn=="next" and M.ctl.waiting==nil and page():find("^MAPPING GRID 2 mapped: fx route next value"), page())
+  -- a step pair: the first key is down
+  k(11,6); k(12,6); check("step pair waits", page():find("^MAP step 11,6 12,6"), page())
+  go("> fx"); press(); go("fx route"); press(); local _, sc = fn_at(11,6)
+  check("step mapped", sc and sc.fn=="step" and sc.x2==12 and sc.y2==6, sc and sc.fn)
+  k(13,6); k(13,7); go("> fx"); press(); go("fx amt"); press(); local _, vc = fn_at(13,6)
+  check("vertical, the first key is down", vc and vc.fn=="step" and vc.x2==13 and vc.y2==7, vc and vc.y2)
+  -- a fader waits, further along
+  k(1,7); k(5,7); check("fader waits", page():find("^MAP fader 5 keys"), page())
+  go("loop"); check("a param that can't be one", page():find("loop no fader"), page()); press(); check("is not mapped", M.ctl.waiting and not fn_at(1,7))
+  menu.key(2,1); check("K2 lets it go", M.ctl.waiting==nil and page():find("^MAPPING GRID 2"), page())
+  k(2,8); k(9,8); check("over mapped keys: says so", page():find("replaces"), page()); menu.key(2,1)
+  check("bottom line", page():find("K3 stop mapping$"), page()); press(); home()
+  -- playing step
+  params:set("fx_route",1); M.draw(); check("at the first option: down is low", at(A,11,14)==4 and at(A,12,14)==9, at(A,11,14))
+  k(12,6); check("up", params:get("fx_route")==2); k(12,6); check("up again", params:get("fx_route")==3)
+  M.draw(); check("at the last: up is low", at(A,12,14)==4 and at(A,11,14)==9); k(12,6); check("stops at the end", params:get("fx_route")==3)
+  k(11,6); check("down", params:get("fx_route")==2)
+  key(5,12,14,1); M.draw(); check("pressed: bright", at(A,12,14)==15); key(5,12,14,0)
+  do
+    local cos = {}
+    clock = { run = function(f) cos[#cos+1] = coroutine.create(f) return #cos end, sleep = function() coroutine.yield() end }
+    local function tick() for _,co in ipairs(cos) do if coroutine.status(co)~="dead" then assert(coroutine.resume(co)) end end end
+    params:set("fx_amt",0); key(5,13,15,1); check("held: one step at once", params:get("fx_amt")==1)
+    tick(); check("then it waits", params:get("fx_amt")==1)
+    tick(); check("held: repeats", params:get("fx_amt")==2); tick(); check("and on", params:get("fx_amt")==3)
+    key(5,13,15,0); tick(); tick(); check("let go: stops", params:get("fx_amt")==3)
+    k(13,6); check("down key", params:get("fx_amt")==2)
+    clock = nil
+  end
+  -- step size and range
+  controls_page(); if M.ctl.sel[2] then menu.key(2,1) end; k(13,6)
+  check("step page", page():find("^GRID 2  key 13,6 param fx amt function step step size 1 click"), page())
+  go("step size"); menu.enc(3,1); check("step size 2", select(2,fn_at(13,6)).size==2 and page():find("2 clicks"), page())
+  go("low"); menu.enc(3,2); menu.enc(3,1); go("high"); for _=1,3 do menu.enc(3,-1) end
+  local st=select(2,fn_at(13,6)); check("range set", math.abs(st.lo-0.2)<0.001 and math.abs(st.hi-0.7)<0.001, tostring(st.lo).." "..tostring(st.hi)); home()
+  params:set("fx_amt",2); k(13,7); check("2 clicks up", params:get("fx_amt")==4); k(13,7); check("again", params:get("fx_amt")==6)
+  k(13,7); check("stops at high", params:get("fx_amt")==7, params:get("fx_amt")); M.draw(); check("at high: up key low", at(A,13,15)==4 and at(A,13,14)==9)
+  for _=1,5 do k(13,6) end; check("stops at low", params:get("fx_amt")==2, params:get("fx_amt")); M.draw(); check("at low: down key low", at(A,13,14)==4)
+  do
+    local cos, slept = {}, {}
+    clock = { run = function(f) cos[#cos+1] = coroutine.create(f) return #cos end, sleep = function(t) slept[#slept+1] = t coroutine.yield() end }
+    local function tick() for _,co in ipairs(cos) do if coroutine.status(co)~="dead" then assert(coroutine.resume(co)) end end end
+    local st2=select(2,fn_at(13,6)); st2.size, st2.lo, st2.hi = nil, nil, nil
+    params:set("fx_amt",0); key(5,13,15,1); for _=1,60 do tick() end
+    check("faster the longer it is held", slept[1]==0.4 and math.abs(slept[2]-1/12)<1e-9 and math.abs(slept[#slept]-1/50)<1e-9, #slept)
+    key(5,13,15,0); clock = nil
+  end
+  -- the bottom line while a key waits
+  mapping(true); controls_page(); k(9,7); check("list: bottom line", page():find("K3 map   K2 back, K3 stop$"), page())
+  menu.key(2,1); menu.enc(2,1); press(); check("K3 on any row stops", not M.ctl.mapping[2]); home()
+
+  -- playing a fader on the page never changes it
+  controls_page(); k(1,3); key(5,1,11,1); key(5,5,11,1); key(5,5,11,0); key(5,1,11,0)
+  local _, pf = fn_at(1,3); check("played on the page, same length", pf and pf.x2==8 and params:get("level")==4, pf and pf.x2); home()
+
   -- saved for the script, and loaded with it
   local f=io.open(TMP.."/kollektiv/controls/test_test_script.lua"); check("saved", f); if f then f:close() end
-  M.ctl.maps={}; hooks.script_post_init(); check("loaded again", #list()==5 and fn_at(5,1)=="trigger", #list())
+  M.ctl.maps={}; hooks.script_post_init(); check("loaded again", #list()==8 and fn_at(5,1)=="trigger" and fn_at(11,6)=="step", #list())
   norns.state.name="other"; hooks.script_post_init(); check("other script: none", #list()==0)
   norns.state.name="test/test script"; hooks.script_post_init()
   key(5,4,9,1); hooks.script_post_cleanup(); check("a held key is let go at cleanup", params:get("gate")==0); key(5,4,9,0)

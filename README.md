@@ -81,20 +81,21 @@ before. The mappings are saved for each script, and for each layout and grid.
 
 To map:
 
-1. K3 on **grid N controls**, then K3 on **start mapping**. The page says MAPPING GRID N,
-   and empty keys on the grid glow low. Keys change nothing while mapping, and other
-   grids keep playing.
-2. Go to PARAMS. Mapping stays on.
-3. Press a key on the grid. It blinks.
-4. Turn a param (press K3 for an on/off or a trigger). The key is mapped.
-   Repeat for more keys.
-5. Back on the controls page, K3 on **stop mapping**. Mapping is also off after a restart.
+1. K3 on **grid N controls**, then K3 on **start mapping**. The page says MAPPING GRID N
+   and guides each step. Empty keys on the grid glow low. Keys change nothing while
+   mapping, and other grids keep playing.
+2. Press a key on the grid. It blinks. For a **step** pair, press the key right next to it
+   (the first key is down, the second up, in a row or a column). For a **fader**, press a
+   key further along the same row or column (the first key is the low end).
+3. Choose the param in the list on the page: it shows the params as PARAMS does, with
+   their groups. K3 on a group opens it, K3 on a param maps it, K2 goes back. A param that
+   doesn't fit says so. Or go to PARAMS and turn the param (K3 for an on/off or a trigger).
+4. Repeat for more keys. K2 lets go of a key that waits.
+5. The bottom line of the page always says how to stop: K3 when nothing waits, or K2 back
+   and then K3 while you choose a param. Mapping is also off after a restart.
 
-Mapping is only started and stopped with K3, never with an encoder.
-
-A param that the script changes by itself is never mapped by mistake. Only a turn
-by hand counts. Two params with the same id (orgnwrms has two "reset") each map to the
-right one.
+Mapping is only started and stopped with K3, never with an encoder. Pressing keys never
+changes a key that is mapped already: change it on its page.
 
 The function is chosen from the param:
 
@@ -105,9 +106,15 @@ The function is chosen from the param:
 | options | next value |
 | number | set value: the value it had when it was mapped |
 
-**Faders**: hold one key and press another in the same row or column. The first key is the
-low end. Faders can go across or up and down, from 2 keys to the whole width or height.
-They turn with the grid.
+**Faders** go across or up and down, from 3 keys to the whole width or height, and turn
+with the grid.
+
+**Step** pairs are two keys next to each other. Each press is one click of E3 in PARAMS:
+a number goes up or down by one, a list moves to the next or the one before, and it stops
+at the ends. Hold a key to keep stepping. The keys are mid while resting, bright when
+pressed, and low when the param can't go further that way. On its page, **step size** sets
+how many clicks one press moves (1 to 20), and **low** and **high** set the range it stays in.
+Held longer, it steps faster.
 
 **The controls page** (K3 on **grid N controls**): press a key on the grid to edit it.
 While the page is on the screen, the key you edit plays when you press it again, so you
@@ -122,16 +129,17 @@ turning E3 for fine steps, as in PARAMS.
   units of the param. The keys between are spread along the param's own curve. A new
   fader starts with the whole range.
 - **value** (set value): what the key sets.
-- **function**: toggle, momentary, trigger, next value, set value or fader, as far as
+- **function**: toggle, momentary, trigger, next value, set value, step or fader, as far as
   they fit the param. E3 picks one, shown with a `*`, and K3 gives it to the key. E2 to
-  another row, another key or leaving the page keeps the old one. For fader, press the end key on the grid: its row and column glow.
+  another row, another key or leaving the page keeps the old one. For fader, press the end key on the grid: its row and column glow. For step, press
+  the key next to it that is up.
   Leaving the page stops it. If the fader covers other controls, it asks first.
 - **clear**: K3, then K3 again.
 
 **LEDs**: while playing, a key shows the state of its param: on is bright, off is low,
 and a fader is lit up to its value (below its range only the first key, above it all). While mapping, steady keys are switches (toggle
 bright, momentary mid), slow blinking keys are presses (trigger bright, next value mid, set
-value low), and fast blinking keys are faders. The grid's LED mode sets the levels. On
+value low), and fast blinking keys have more than one key (faders bright, step pairs mid). The grid's LED mode sets the levels. On
 mono, keys that are off and keys that only fire are dark, and while mapping only steady,
 slow and fast are shown.
 
