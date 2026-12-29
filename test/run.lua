@@ -120,7 +120,7 @@ g1:led(2,2,4); g1:led(2,2,3,true); g1:refresh(); check("relative", at(A,2,2)==7)
 g1:all(-3,true); g1:refresh(); check("all relative", at(A,2,2)==4)
 g1:led(3.0,1.0,7.6); g1:refresh(); check("float level", at(A,3,1)==7)
 local s=A.sent; g1:refresh(); check("no change, nothing sent", A.sent==s)
-g1:intensity(3); check("intensity", A.int==nil)
+g1:intensity(3); check("a script cannot change the brightness", A.int==15, A.int)
 g1:all(0); g1:refresh()
 
 -- menu helpers
@@ -131,7 +131,7 @@ local function row(label) for i,r in ipairs(main.rows()) do if r.label==label th
 local function turn(label,d,times) menu.enc(2,1) main.pos=assert(row(label),label) for _=1,times or 1 do menu.enc(3,d) end end
 local function val(label) local _,r=row(label) return r and r.value() end
 for i=1,#main.rows() do menu.enc(2,1); menu.redraw() end
-check("row order", main.rows()[1].label=="kollektiv" and main.rows()[2].label=="layout" and main.rows()[3].label=="presets")
+check("row order", main.rows()[1].label=="kollektiv" and main.rows()[2].label=="layout" and main.rows()[3].label=="brightness" and main.rows()[4].label=="presets")
 check("menu values", val("kollektiv"):find("^auto") and val("grid 2 to")=="port 2" and val("kollektiv")=="auto: 256 m256")
 
 -- leds: what the menu shows is what is on the grid, and only on this part
@@ -500,8 +500,8 @@ do
   local was=fired; k(5,1); check("trigger", fired==was+1)
   resets.a, resets.b = 0, 0; k(7,1); check("same id: plays the right one", resets.a==1 and resets.b==0, resets.a.." "..resets.b)
   local _, lc = fn_at(2,1); local keep = lc.index; lc.index = 1; params:set("loop",0); k(2,1); check("moved param: found by its id", params:get("loop")==1); k(2,1); lc.index = keep
-  k(5,3); check("fader", params:get("level")==4 and at(A,5,11)==15 and at(A,6,11)==4 and at(A,1,11)==15, params:get("level"))
-  k(8,3); check("fader top", params:get("level")==7); k(1,3); check("fader bottom", params:get("level")==0 and at(A,1,11)==15 and at(A,2,11)==4)
+  k(5,3); check("fader", params:get("level")==4 and at(A,5,11)==15 and at(A,6,11)==2 and at(A,1,11)==6, params:get("level"))
+  k(8,3); check("fader top", params:get("level")==7); k(1,3); check("fader bottom", params:get("level")==0 and at(A,1,11)==15 and at(A,2,11)==2)
   k(6,8); check("vertical: bottom is low", params:get("steps")==1); k(6,5); check("vertical top", params:get("steps")==16)
   params:set("level",7); M.draw(); check("follows the param", at(A,8,11)==15)
   check("empty keys dark in play", at(A,16,16)==0)
@@ -545,8 +545,8 @@ do
   go("low"); for _=1,200 do menu.enc(3,-1) end; go("low"); for _=1,10 do menu.enc(3,1) end
   home(); k(1,1); check("first key is low", math.abs(params:get_raw("cutoff")-0.1)<0.001); k(3,1); check("end key is high", math.abs(params:get_raw("cutoff")-0.8)<0.001)
   k(2,1); check("between", math.abs(params:get_raw("cutoff")-0.45)<0.001)
-  params:set_raw("cutoff",0.95); M.draw(); check("above: all lit", at(A,1,9)==15 and at(A,3,9)==15)
-  params:set_raw("cutoff",0); M.draw(); check("below: first only", at(A,1,9)==15 and at(A,2,9)==4)
+  params:set_raw("cutoff",0.95); M.draw(); check("above: all lit", at(A,1,9)==8 and at(A,2,9)==11 and at(A,3,9)==15, at(A,1,9))
+  params:set_raw("cutoff",0); M.draw(); check("below: first only", at(A,1,9)==15 and at(A,2,9)==2)
   -- the range is saved, and a new fader starts with the full range
   M.ctl.maps={}; hooks.script_post_init(); c1=select(2,fn_at(1,1)); check("range is saved", c1 and math.abs(c1.hi-0.8)<0.001)
   controls_page(); k(1,1); go("function"); menu.enc(3,-1); menu.enc(3,-1); press(); check("back from fader keeps the first key", fn_at(1,1)=="set" and select(2,fn_at(1,1)).x2==nil and select(2,fn_at(1,1)).hi==nil)
@@ -575,9 +575,9 @@ do
   k(2,8); k(9,8); check("over mapped keys: says so", page():find("replaces"), page()); menu.key(2,1)
   check("bottom line", page():find("K3 stop mapping$"), page()); press(); home()
   -- playing step
-  params:set("fx_route",1); M.draw(); check("at the first option: down is low", at(A,11,14)==4 and at(A,12,14)==9, at(A,11,14))
+  params:set("fx_route",1); blink(0); check("at the first option: down is dark", at(A,11,14)==2 and at(A,12,14)==8, at(A,11,14))
   k(12,6); check("up", params:get("fx_route")==2); k(12,6); check("up again", params:get("fx_route")==3)
-  M.draw(); check("at the last: up is low", at(A,12,14)==4 and at(A,11,14)==9); k(12,6); check("stops at the end", params:get("fx_route")==3)
+  blink(0); check("at the last: up is dark", at(A,12,14)==2 and at(A,11,14)==8); k(12,6); check("stops at the end", params:get("fx_route")==3)
   k(11,6); check("down", params:get("fx_route")==2)
   key(5,12,14,1); M.draw(); check("pressed: bright", at(A,12,14)==15); key(5,12,14,0)
   do
@@ -598,8 +598,14 @@ do
   go("low"); menu.enc(3,2); menu.enc(3,1); go("high"); for _=1,3 do menu.enc(3,-1) end
   local st=select(2,fn_at(13,6)); check("range set", math.abs(st.lo-0.2)<0.001 and math.abs(st.hi-0.7)<0.001, tostring(st.lo).." "..tostring(st.hi)); home()
   params:set("fx_amt",2); k(13,7); check("2 clicks up", params:get("fx_amt")==4); k(13,7); check("again", params:get("fx_amt")==6)
-  k(13,7); check("stops at high", params:get("fx_amt")==7, params:get("fx_amt")); M.draw(); check("at high: up key low", at(A,13,15)==4 and at(A,13,14)==9)
-  for _=1,5 do k(13,6) end; check("stops at low", params:get("fx_amt")==2, params:get("fx_amt")); M.draw(); check("at low: down key low", at(A,13,14)==4)
+  k(13,7); check("stops at high", params:get("fx_amt")==7, params:get("fx_amt")); blink(0); check("at high: up key dark", at(A,13,15)==2 and at(A,13,14)==8)
+  for _=1,5 do k(13,6) end; check("stops at low", params:get("fx_amt")==2, params:get("fx_amt")); blink(0); check("at low: down key dark", at(A,13,14)==2)
+  -- the pulse: faster the closer the param is to the key's end
+  params:set("fx_amt",6); blink(0.25); local up_fast = at(A,13,15); local down_slow = at(A,13,14)
+  check("closer to high: the up key pulses faster", up_fast < down_slow, up_fast.." "..down_slow)
+  turn("grid 2 leds",1); blink(0); check("4-step: at rest mid", at(A,13,14)==8 and at(A,13,15)==8); blink(0.4); check("4-step: pulses to low", at(A,13,15)==4, at(A,13,15))
+  turn("grid 2 leds",1); blink(0); check("mono: at rest on", at(A,13,14)==15); params:set("fx_amt",2); blink(0); check("mono: at an end dark", at(A,13,14)==0)
+  turn("grid 2 leds",-1,2)
   do
     local cos, slept = {}, {}
     clock = { run = function(f) cos[#cos+1] = coroutine.create(f) return #cos end, sleep = function(t) slept[#slept+1] = t coroutine.yield() end }
@@ -637,6 +643,18 @@ do
   mapping(false,1); key(5,1,16,1); key(5,1,16,0); check("plays", params:get("steps")==16)
   turn("grid 1 to",-1,4); turn("layout",-1,9); check("as before", names():find("^kollektiv 1|kollektiv 2|"), names())
   params = nil; norns.pmap = nil
+end
+
+-- brightness of the whole real grid
+do
+  home(); check("brightness 100 %", val("brightness")=="100 %")
+  turn("brightness",-1,3); check("70 %", val("brightness")=="70 %" and A.int==util.round(70*15/100), A.int)
+  turn("brightness",-1,9); check("not below 10 %", val("brightness")=="10 %" and A.int==2, A.int)
+  turn("brightness",1,9); check("back to 100 %", A.int==15)
+  turn("brightness",-1,5)
+  local f=io.open(TMP.."/kollektiv/settings.lua"); local t=f and f:read("a") or ""; if f then f:close() end
+  check("saved", t:find("bright") and t:find("50"), #t)
+  turn("brightness",1,5)
 end
 
 -- the log

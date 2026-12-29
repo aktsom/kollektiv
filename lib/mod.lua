@@ -11,7 +11,7 @@ local mod = require 'core/mods'
 local tabutil = require 'tabutil'
 local textentry = require 'textentry'
 
-local VERSION = "0.6.8"
+local VERSION = "0.6.9"
 local NAME = mod.this_name or "kollektiv"
 local PORTS = 4       -- norns has four grid ports
 local FIRST_ID = 9000 -- device ids of the parts (real devices count from 1)
@@ -139,7 +139,7 @@ end
 
 local function default_config()
   local c = { split = true, uses = "auto", layout = 1, layout128 = FIRST_128, parts = {}, leds = {},
-    views = default_views() }
+    views = default_views(), bright = {} }
   for _, l in ipairs(LAYOUTS) do
     c.parts[l.id] = {}
     for n, p in ipairs(l.parts) do
@@ -236,6 +236,12 @@ local function load_config()
   if not t then return c end
   if type(t.split) == "boolean" then c.split = t.split end
   if type(t.uses) == "string" and t.uses ~= "" then c.uses = t.uses end
+  if type(t.bright) == "table" then
+    for name, b in pairs(t.bright) do
+      local v = whole(b, 10, 100)
+      if type(name) == "string" and v and v % 10 == 0 then c.bright[name] = v end
+    end
+  end
   local i = layout_index(t.layout)
   if i and not LAYOUTS[i].size then c.layout = i end
   i = layout_index(t.layout128)
@@ -270,7 +276,8 @@ end
 
 local function save_config()
   save_table("settings.lua", { split = cfg.split, uses = cfg.uses, layout = LAYOUTS[cfg.layout].id,
-    layout128 = LAYOUTS[cfg.layout128].id, parts = cfg.parts, leds = cfg.leds, old_leds = cfg.old_leds, views = cfg.views })
+    layout128 = LAYOUTS[cfg.layout128].id, parts = cfg.parts, leds = cfg.leds, old_leds = cfg.old_leds, views = cfg.views,
+    bright = cfg.bright })
 end
 
 -- the grid on the screen in Verdandi (norns on a computer)
@@ -823,13 +830,16 @@ end
 
 -- the levels of a grid in its led mode. idle: a key that only does
 -- something when it is pressed
+-- rest and dark: a step key at rest and at its end. smooth: varibright, all
+-- 16 levels can be used
 local function levels(n)
   local mode = led_cfg(n).mode
-  if mode == 2 then return { low = 0, mid = 15, high = 15, idle = 0 } end
+  if mode == 2 then return { low = 0, mid = 15, high = 15, idle = 0, rest = 15, dark = 0 } end
   if mode == 1 then
-    return { low = STEP_LEVELS.low, mid = STEP_LEVELS.mid, high = STEP_LEVELS.high, idle = STEP_LEVELS.mid }
+    return { low = STEP_LEVELS.low, mid = STEP_LEVELS.mid, high = STEP_LEVELS.high, idle = STEP_LEVELS.mid,
+      rest = STEP_LEVELS.mid, dark = STEP_LEVELS.low }
   end
-  return { low = 4, mid = 9, high = 15, idle = 9 }
+  return { low = 4, mid = 9, high = 15, idle = 9, rest = 8, dark = 2, smooth = true }
 end
 
 local function play_level(c, i, L)
@@ -840,16 +850,31 @@ local function play_level(c, i, L)
   if fn == "hold" then return ctl.pressed[c] and L.high or L.low end
   if fn == "step" then
     if ctl.pressed[c] == i + 1 then return L.high end
-    -- a key that can't go further is low
+    -- a key at its end is steady dark. the others pulse, faster the closer
+    -- the param is to their end
+    local lo, hi = c.lo or 0, c.hi or 1
     local at = raw(p)
-    if (i == 0 and at <= (c.lo or 0) + 0.0005) or (i == 1 and at >= (c.hi or 1) - 0.0005) then return L.low end
-    return L.mid
+    if (i == 0 and at <= lo + 0.0005) or (i == 1 and at >= hi - 0.0005) then return L.dark end
+    local part = util.clamp((at - lo) / (hi - lo), 0, 1)
+    local close = i == 1 and part or 1 - part
+    local period = 1.6 - 1.3 * close
+    local phase = (now() % period) / period
+    if L.smooth then return util.round(L.rest - (L.rest - L.dark) * (0.5 - 0.5 * math.cos(phase * 2 * math.pi))) end
+    return phase < 0.5 and L.rest or L.dark
   end
   if fn == "fader" then
     -- below the range only the first key is lit, above it all of them
     local lo, hi = c.lo or 0, c.hi or 1
     local at = util.clamp((raw(p) - lo) / (hi - lo), 0, 1)
-    return i <= util.round(at * (#cells(c) - 1)) and L.high or L.low
+    local pos = at * (#cells(c) - 1)
+    if L.smooth then
+      -- brighter along the fader, and the key after it shows the part between
+      local full = math.floor(pos)
+      if i <= full then return util.round(4 + 11 * (i + 1) / (full + 1)) end
+      if i == full + 1 then return util.round(2 + (pos - full) * 10) end
+      return 2
+    end
+    return i <= util.round(pos) and L.high or L.low
   end
   if fn == "set" and math.abs(raw(p) - c.value) < step(p) / 2 then return L.high end
   return ctl.pressed[c] and L.high or L.idle
@@ -1321,11 +1346,22 @@ local function dark()
 end
 
 -- pictures: what the parts showed on the grid that was split before, if any
+-- the brightness of the whole real grid, in %, from the grid's own setting
+local function bright_key() return src and src.name or cfg.uses end
+local function brightness() return cfg.bright[bright_key()] or 100 end
+
+local function set_intensity(dev, pct)
+  if not (dev and _norns.monome_intensity) then return end
+  local ok, err = pcall(_norns.monome_intensity, dev, util.round(pct * 15 / 100))
+  if not ok then print("kollektiv: brightness: " .. tostring(err)) end
+end
+
 local function start_split(id, serial, name, dev, pictures)
   local keys = split_size(name, dev)
   src = { id = id, serial = serial, name = name .. " " .. serial, plain_name = name,
     dev = dev, size = keys }
   _norns.grid_set_rotation(dev, 0)
+  set_intensity(dev, brightness())
   dark()
   make_parts(pictures)
   print("kollektiv: " .. src.name .. " is split, " .. layout().name)
@@ -1338,7 +1374,11 @@ local function end_split(gone)
   klog("split ends", src.id, src.name, gone and "(unplugged)" or "")
   src.gone = gone
   drop_parts()
-  if not gone then dark() end
+  if not gone then
+    dark()
+    -- the grid goes back to norns at full brightness
+    set_intensity(src.dev, 100)
+  end
   local s = src
   src = nil
   release_ports()
@@ -2236,6 +2276,13 @@ local function main_rows()
       change = function(d)
         local l = layouts_of(size())
         set_layout(l[util.clamp((tabutil.key(l, layout_now()) or 1) + d, 1, #l)])
+      end },
+    -- of the whole real grid, for varibright grids that get very bright
+    { label = "brightness",
+      value = function() return brightness() .. " %" end,
+      change = function(d)
+        cfg.bright[bright_key()] = util.clamp(brightness() + d * 10, 10, 100)
+        if src then set_intensity(src.dev, brightness()) end
       end },
     { label = "presets", value = function() return ">" end,
       press = function()

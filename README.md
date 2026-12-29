@@ -20,6 +20,7 @@ keeps its own ports and rotation.
 | --- | --- |
 | kollektiv | which connected grid is split, or off, see below |
 | layout | for a 256: 2x128 top/bottom, 2x128 left/right, 128 top, bottom, left or right + 2x64, 4x64, whole. For a 128: 2x64, whole |
+| brightness | of the whole grid, 10 % to 100 %, saved for each grid. For varibright grids, which get very bright |
 | presets | save and load the whole setup, see below |
 | grid N to | the norns grid port of this grid, none, or map controls |
 | grid N rotate | 0, 90, 180, 270 |
@@ -112,7 +113,8 @@ with the grid.
 **Step** pairs are two keys next to each other. Each press is one click of E3 in PARAMS:
 a number goes up or down by one, a list moves to the next or the one before, and it stops
 at the ends. Hold a key to keep stepping. The keys are mid while resting, bright when
-pressed, and low when the param can't go further that way. On its page, **step size** sets
+pressed. Both keys pulse, each one faster the closer the param is to its end, and a key at
+its end is steady dark. On its page, **step size** sets
 how many clicks one press moves (1 to 20), and **low** and **high** set the range it stays in.
 Held longer, it steps faster.
 
@@ -137,7 +139,9 @@ turning E3 for fine steps, as in PARAMS.
 - **clear**: K3, then K3 again.
 
 **LEDs**: while playing, a key shows the state of its param: on is bright, off is low,
-and a fader is lit up to its value (below its range only the first key, above it all). While mapping, steady keys are switches (toggle
+and a fader is lit up to its value (below its range only the first key, above it all). On a
+varibright grid (LED mode off) a fader grows brighter along its length, and the key after it
+shows the part between two keys. While mapping, steady keys are switches (toggle
 bright, momentary mid), slow blinking keys are presses (trigger bright, next value mid, set
 value low), and fast blinking keys have more than one key (faders bright, step pairs mid). The grid's LED mode sets the levels. On
 mono, keys that are off and keys that only fire are dark, and while mapping only steady,
