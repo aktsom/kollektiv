@@ -78,7 +78,10 @@ script and going back to a port.
 
 Set **grid N to** to `map controls`. Scripts don't see that grid any more: each key
 changes a param of the script that is running. norns' own midi mapping works as
-before. The mappings are saved for each script, and for each layout and grid.
+before. The mappings are saved for each script, and for each layout and grid, in
+`dust/data/kollektiv/controls/<script>.lua`. The controls page shows the script in its
+title and `saved: data/kol../controls/` at the bottom. **clear all** on that page clears
+every mapping of the grid for this script and layout: K3, then K3 again.
 
 To map:
 
@@ -135,7 +138,7 @@ turning E3 for fine steps, as in PARAMS.
   they fit the param. E3 picks one, shown with a `*`, and K3 gives it to the key. E2 to
   another row, another key or leaving the page keeps the old one. For fader, press the end key on the grid: its row and column glow. For step, press
   the key next to it that is up.
-  Leaving the page stops it. If the fader covers other controls, it asks first.
+  Leaving the page stops it. If the fader covers other mappings, it asks first (replaces N mappings, K3).
 - **clear**: K3, then K3 again.
 
 **LEDs**: while playing, a key shows the state of its param: on is bright, off is low,

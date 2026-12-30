@@ -461,7 +461,7 @@ do
   check("dark with no controls", bottom(0)==128)
   g2.key=rec(2); local n=#ev; key(5,1,9,1); key(5,1,9,0); check("no keys reach a script", #ev==n)
   -- map mode
-  controls_page(); check("start view", page()=="GRID 2 CONTROLS start mapping K3 edit a key press it", page())
+  controls_page(); check("start view", page()=="GRID 2 CONTROLS  test sc.. start mapping K3 edit a mapping press it clear all none saved: data/kol../controls/", page())
   go("start mapping"); press(); check("mapping view", page()=="MAPPING GRID 2 press a key next to it: step pair further on: fader K3 stop mapping" and menu.pages[#menu.pages].mark, page()); home()
   blink(OFF_FAST); check("mapping: empty keys glow", val("grid 2 controls")=="MAPPING" and bottom(4)==128, bottom(4))
   k(1,1); blink(ON_FAST); check("waiting key blinks", at(A,1,9)==15); blink(OFF_FAST); check("and off", at(A,1,9)==0)
@@ -488,7 +488,7 @@ do
   k(1,3); k(5,3); local _, lf = fn_at(1,3); check("a mapped fader keeps its length", lf and lf.x2==8 and M.ctl.waiting and M.ctl.waiting.c==lf and M.ctl.waiting.x2==8, lf and lf.x2)
   M.ctl.waiting = nil; M.ctl.sel[2] = f
   -- play
-  controls_page(); menu.enc(2,1); press(); check("after mapping: the last mapped key", page():find("^GRID 2  key 6,8 param steps function fader"), page()); home()
+  controls_page(); menu.enc(2,1); press(); check("after mapping: the last mapped key", page():find("^GRID 2  mapping 6,8 param steps function fader"), page()); home()
   blink(0)
   check("play mode", val("grid 2 controls")==">" and not M.ctl.mapping[2])
   params:set("loop",0); k(2,1); check("toggle on", params:get("loop")==1 and at(A,2,9)==15)
@@ -511,9 +511,9 @@ do
   mapping(true); blink(OFF_FAST); check("mono map mode", at(A,16,16)==0 and at(A,4,9)==15 and at(A,2,9)==15 and at(A,1,9)==15)
   mapping(false); menu.init(); turn("grid 2 leds",0); press(); check("leds page has the mode only", page()=="GRID 2 LEDS mode mono", page()); home(); turn("grid 2 leds",-1,2)
   -- the controls page
-  controls_page(); k(6,8); check("a fader key", page()=="GRID 2  key 6,8 param steps function fader length 4 keys low 1", page())
-  params:set("loop",0); k(2,1); check("pressing chooses, doesn't play", params:get("loop")==0 and page()=="GRID 2  key 2,1 param loop function toggle clear K3", page())
-  menu.key(2,1); check("K2: back to the start", page():find("^GRID 2 CONTROLS start mapping") and #menu.pages==2, page())
+  controls_page(); k(6,8); check("a fader key", page()=="GRID 2  mapping 6,8 param steps function fader length 4 keys low 1", page())
+  params:set("loop",0); k(2,1); check("pressing chooses, doesn't play", params:get("loop")==0 and page()=="GRID 2  mapping 2,1 param loop function toggle clear K3", page())
+  menu.key(2,1); check("K2: back to the start", page():find("^GRID 2 CONTROLS  test sc.. start mapping") and #menu.pages==2, page())
   k(9,1); check("empty key", page():find("key 9,1 not mapped"), page())
   _menu.mode=false; params:set("loop",0); k(2,1); check("menu not on the screen: keys play", params:get("loop")==1); k(2,1); _menu.mode=nil
   k(2,1); go("function"); menu.enc(3,1); check("picked, not given yet", fn_at(2,1)=="toggle" and page():find("function momentary %*"), page())
@@ -529,11 +529,11 @@ do
   blink(OFF_FAST); check("row and column glow", at(A,9,9)==9 and at(A,1,16)==9 and at(A,2,9)==4, at(A,9,9))
   home(); check("leaving cancels", fn_at(1,1)=="set" and M.ctl.want_end==nil)
   controls_page(); k(1,1); go("function"); menu.enc(3,1); menu.enc(3,1); press(); k(3,2); check("not in line: ignored", M.ctl.want_end)
-  k(3,1); check("covers keys: asks", page():find("replaces 2 keys K3 to go on") and fn_at(2,1)=="hold", page())
+  k(3,1); check("covers keys: asks", page():find("replaces 2 mappings K3") and fn_at(2,1)=="hold", page())
   press(); check("fader made", fn_at(1,1)=="fader" and not fn_at(2,1) and not fn_at(3,1) and #list()==6, #list())
   check("length row", page():find("length 3 keys") and menu.pages[#menu.pages].rows()[menu.pages[#menu.pages].pos].label=="length", page())
   menu.enc(3,-1); check("shorter", select(2,fn_at(1,1)).x2==2 and page():find("2 keys")); menu.enc(3,1); check("longer", select(2,fn_at(1,1)).x2==3)
-  menu.enc(3,1); check("onto a mapped key asks", page():find("replaces 1 key K3 to go on") and select(2,fn_at(1,1)).x2==3, page())
+  menu.enc(3,1); check("onto a mapped key asks", page():find("replaces 1 mapping K3") and select(2,fn_at(1,1)).x2==3, page())
   menu.key(2,1); controls_page(); k(1,1)
   -- range
   check("full range at first", page():find("low 20.0 hz") or page():find("low 20 hz"), page())
@@ -551,7 +551,7 @@ do
   M.ctl.maps={}; hooks.script_post_init(); c1=select(2,fn_at(1,1)); check("range is saved", c1 and math.abs(c1.hi-0.8)<0.001)
   controls_page(); k(1,1); go("function"); menu.enc(3,-1); menu.enc(3,-1); press(); check("back from fader keeps the first key", fn_at(1,1)=="set" and select(2,fn_at(1,1)).x2==nil and select(2,fn_at(1,1)).hi==nil)
   go("clear"); check("clear shows K3", page():find("clear K3$"), page()); press(); check("one K3 does not clear", #list()==6 and page():find("clear K3 again to clear"), page())
-  go("function"); go("clear"); menu.enc(2,-1); menu.enc(2,1); check("E2 away stops it", page():find("clear K3$"), page()); press(); press(); check("cleared", #list()==5 and page():find("^GRID 2 CONTROLS start mapping"), page())
+  go("function"); go("clear"); menu.enc(2,-1); menu.enc(2,1); check("E2 away stops it", page():find("clear K3$"), page()); press(); press(); check("cleared", #list()==5 and page():find("^GRID 2 CONTROLS  test sc.. start mapping"), page())
   home()
   -- guided mapping: choose the param on the page
   controls_page(); if M.ctl.sel[2] then menu.key(2,1) end; go("start mapping"); press()
@@ -593,7 +593,7 @@ do
   end
   -- step size and range
   controls_page(); if M.ctl.sel[2] then menu.key(2,1) end; k(13,6)
-  check("step page", page():find("^GRID 2  key 13,6 param fx amt function step step size 1 click"), page())
+  check("step page", page():find("^GRID 2  mapping 13,6 param fx amt function step step size 1 click"), page())
   go("step size"); menu.enc(3,1); check("step size 2", select(2,fn_at(13,6)).size==2 and page():find("2 clicks"), page())
   go("low"); menu.enc(3,2); menu.enc(3,1); go("high"); for _=1,3 do menu.enc(3,-1) end
   local st=select(2,fn_at(13,6)); check("range set", math.abs(st.lo-0.2)<0.001 and math.abs(st.hi-0.7)<0.001, tostring(st.lo).." "..tostring(st.hi)); home()
@@ -622,6 +622,20 @@ do
   -- playing a fader on the page never changes it
   controls_page(); k(1,3); key(5,1,11,1); key(5,5,11,1); key(5,5,11,0); key(5,1,11,0)
   local _, pf = fn_at(1,3); check("played on the page, same length", pf and pf.x2==8 and params:get("level")==4, pf and pf.x2); home()
+
+  -- clear all, with K3 twice
+  do
+    local before = #list()
+    controls_page(); if M.ctl.sel[2] then menu.key(2,1) end
+    go("clear all"); check("clear all row", page():find("clear all "..before.." mappings  K3"), page())
+    press(); check("asks first", #list()==before and page():find("clear "..before.." mappings%? K3 again"), page())
+    menu.enc(2,-1); menu.enc(2,1); check("E2 away: no", page():find("clear all "..before.." mappings"), page())
+    local saved = {} for i,c in ipairs(list()) do saved[i] = c end
+    go("clear all"); press(); press(); check("all cleared", #list()==0 and page():find("clear all none"), page())
+    M.draw(); check("grid 2 dark", bottom(0)==128, bottom(0))
+    for i,c in ipairs(saved) do list()[i] = c end
+    M.save_controls(); home()
+  end
 
   -- saved for the script, and loaded with it
   local f=io.open(TMP.."/kollektiv/controls/test_test_script.lua"); check("saved", f); if f then f:close() end

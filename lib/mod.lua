@@ -11,7 +11,7 @@ local mod = require 'core/mods'
 local tabutil = require 'tabutil'
 local textentry = require 'textentry'
 
-local VERSION = "0.6.9"
+local VERSION = "0.6.10"
 local NAME = mod.this_name or "kollektiv"
 local PORTS = 4       -- norns has four grid ports
 local FIRST_ID = 9000 -- device ids of the parts (real devices count from 1)
@@ -660,7 +660,7 @@ local function control_at(n, x, y)
   end
 end
 
--- the controls other than keep that have a key in ks, and how many keys they have
+-- the controls other than keep that have a key in ks, and how many there are
 local function covered(n, ks, keep)
   local t, keys = {}, 0
   for _, c in ipairs(list(n)) do
@@ -669,7 +669,7 @@ local function covered(n, ks, keep)
       for _, k in ipairs(cells(c)) do
         for _, m in ipairs(ks) do if k[1] == m[1] and k[2] == m[2] then hit = true end end
       end
-      if hit then t[c], keys = true, keys + #cells(c) end
+      if hit then t[c], keys = true, keys + 1 end
     end
   end
   return t, keys
@@ -956,6 +956,21 @@ local function make_fader(n, c, x2, y2, kind)
   remove_controls(n, (covered(n, cells(c), c)))
   ctl.want_end, ctl.sel[n] = nil, c
   save_controls()
+end
+
+-- every mapping of a grid, for this script and layout
+local function clear_all(n)
+  local l = list(n)
+  for i = #l, 1, -1 do
+    local c = l[i]
+    ctl.rep[c] = nil
+    if ctl.prev[c] then play(c, 0, 0) end
+  end
+  remove_controls(n, (function() local t = {} for _, c in ipairs(l) do t[c] = true end return t end)())
+  if ctl.want_end and ctl.want_end.n == n then ctl.want_end = nil end
+  ctl.last[n] = nil
+  save_controls()
+  draw_part(n)
 end
 
 local function clear_control(n, c)
@@ -2004,7 +2019,7 @@ function mapping_rows(n, page)
   local rows = {}
   if not w.c then
     local _, keys = covered(n, cells(w))
-    if keys > 0 then rows[#rows + 1] = { label = "replaces " .. keys .. (keys == 1 and " key" or " keys") } end
+    if keys > 0 then rows[#rows + 1] = { label = "replaces " .. keys .. (keys == 1 and " mapping" or " mappings") } end
   end
   local entries = param_entries(page.group)
   if #entries == 0 then rows[#rows + 1] = { label = "no params" } end
@@ -2044,19 +2059,44 @@ local function control_rows(n, page)
   -- out of mapping the page starts at the top again
   if page.view then page.pos, page.view = 1, nil end
   if not c then
-    page.title = "GRID " .. n .. " CONTROLS"
+    -- the script these mappings are saved for, and where
+    local st = norns and norns.state or {}
+    local name = st.shortname
+    if not name or name == "" then name = st.name or "" end
+    name = tostring(name):match("([^/]*)$")
+    if #name > 9 then name = name:sub(1, 7) .. ".." end
+    page.title = "GRID " .. n .. " CONTROLS  " .. name
+    page.footer = "saved: data/kol../controls/"
     local rows = {
       { label = "start mapping", value = function() return "K3" end,
         press = function() set_mapping(n, true) end },
-      { label = "edit a key", value = function() return "press it" end },
+      { label = "edit a mapping", value = function() return "press it" end },
     }
     local k = ctl.sel_key
     if k and k.n == n then
       rows[#rows + 1] = { label = "key " .. k.x .. "," .. k.y, value = function() return "not mapped" end }
     end
+    -- K3, then K3 again. E2 to another row stops it
+    -- a fader or a step pair is one mapping
+    local count = #list(n)
+    local maps = count .. (count == 1 and " mapping" or " mappings")
+    rows[#rows + 1] = { label = page.clear_all and "clear " .. maps .. "?" or "clear all",
+      value = function()
+        if count == 0 then return "none" end
+        return page.clear_all and "K3 again" or maps .. "  K3"
+      end,
+      press = function()
+        if count == 0 then return end
+        if not page.clear_all then
+          page.clear_all = true
+          return
+        end
+        page.clear_all = nil
+        clear_all(n)
+      end }
     return rows
   end
-  page.title = "GRID " .. n .. "  key " .. c.x .. "," .. c.y
+  page.title = "GRID " .. n .. "  mapping " .. c.x .. "," .. c.y
   -- a function that was picked but not given goes with the key it was for
   if page.pick_for ~= c then page.pick, page.pick_for = nil, c end
   local p = param_of(c)
@@ -2081,8 +2121,8 @@ local function control_rows(n, page)
   if want and want.confirm then
     -- K3 is pressed where the question is
     if not want.confirm.shown then page.pos, want.confirm.shown = #rows + 1, true end
-    rows[#rows + 1] = { label = "replaces " .. want.confirm.keys .. (want.confirm.keys == 1 and " key" or " keys"),
-      value = function() return "K3 to go on" end,
+    rows[#rows + 1] = { label = "replaces " .. want.confirm.keys .. (want.confirm.keys == 1 and " mapping" or " mappings"),
+      value = function() return "K3" end,
       press = function()
         make_fader(n, c, want.confirm.x2, want.confirm.y2, want.kind)
         draw_part(n)
@@ -2382,7 +2422,7 @@ menu.enc = function(n, d)
   if not cfg or d == 0 then return end
   local page = top()
   if n == 2 then
-    page.turning, page.sure, page.said, page.clear, page.pick, learn = nil, nil, nil, nil, nil, nil
+    page.turning, page.sure, page.said, page.clear, page.pick, page.clear_all, learn = nil, nil, nil, nil, nil, nil, nil
     page.pos = util.clamp(page.pos + (page == main and d or (d > 0 and 1 or -1)), 1, #page.rows())
   elseif n == 3 then
     local row = page.rows()[page.pos]
@@ -2468,4 +2508,4 @@ mod.menu.register(NAME, menu)
 return { menu = menu, main = main, leds = grid_leds, parts = function() return parts end,
   config = function() return cfg end, presets = function() return presets end,
   ctl = ctl, draw = draw_all, set_now = function(f) now = f end,
-  pending = function() return pending end }
+  pending = function() return pending end, save_controls = function() save_controls() end }
