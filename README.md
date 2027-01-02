@@ -73,11 +73,18 @@ You can also go to PARAMS while mapping and turn the param you want instead.
 | fader | a row or column of keys, from 3 keys to the whole grid |
 
 **Editing:** open **grid N controls** and press a key on the grid. Its page shows the
-param and the function, and for faders and step pairs:
+param and the function (K3 on **param** picks another param for the same keys), and
+for faders and step pairs:
 
 - **length** of a fader, in keys.
 - **low** and **high**: the range of a fader or a step pair.
 - **step size**: how many clicks a step key moves per press.
+- **slew** (faders): how long the fader takes from low to high, so it glides to the key
+  you press. Off by default. **sync** sets it in seconds (0.1 s to 5 min) or in beats of
+  the norns clock (1/16 to 64 bars), which follows the tempo.
+- **cycle** (faders with slew): the fader moves back and forth between low and high,
+  like an LFO. The slew time is then one full cycle; in beats it starts on a bar line.
+  Pressing a key jumps it there, and it cycles on.
 - **clear**: K3, then K3 again.
 
 While the page is open, pressing that key again lets you try it. Hold K3 while turning
@@ -89,14 +96,15 @@ part.
 
 **On the grid:** a toggle is bright when on and low when off, a fader is lit up to its
 value, and the other keys light up when you press them. A step pair pulses, faster the
-closer the param is to that key's end, and the key at an end goes steady dark. While
-mapping, keys blink to show what they are: steady for switches, slow for single presses,
+closer the param is to that key's end, and the key at an end goes steady dark. Near
+the middle (47 to 53 %) both keys pulse together. A fader with slew or cycle shows
+where it is as it moves. While mapping, keys blink to show what they are: steady for switches, slow for single presses,
 fast for faders and step pairs.
 
 ## Notes
 
-A map-controls part can also have one rectangle of keys that plays MIDI notes, like a
-keyboard. The rest of the part can still be mapped.
+A map-controls part can also have one rectangle of keys that plays notes, like a
+keyboard, to a MIDI port, an nb voice, or both. The rest of the part can still be mapped.
 
 **To make it:** start mapping, press the key that will be the lower-left corner (it plays
 the root), choose `notes` at the top of the list, then press the top-right key. K2 goes
@@ -141,6 +149,9 @@ Set **grid N leds** to match your grid:
 - **4-step**: for the 2011 grids with four levels. K3 opens a page where you choose
   where low, mid and high begin.
 - **mono**: for grids that are only on or off. LEDs light from the level you choose.
+
+For a map-controls part, **pulse** sets how slowly step pairs pulse: 1x, 2x, 3x
+(default), 4x, 6x, 8x, or steady (no pulse; a key still goes dark at its end).
 
 ## Pages
 

@@ -510,7 +510,7 @@ do
   turn("grid 2 leds",1); M.draw(); check("4-step levels", at(A,2,9)==4 and at(A,8,11)==15 and at(A,3,9)==8)
   turn("grid 2 leds",1); M.draw(); check("mono: off keys dark", at(A,2,9)==0 and at(A,3,9)==0 and at(A,8,11)==15)
   mapping(true); blink(OFF_FAST); check("mono map mode", at(A,16,16)==0 and at(A,4,9)==15 and at(A,2,9)==15 and at(A,1,9)==15)
-  mapping(false); menu.init(); turn("grid 2 leds",0); press(); check("leds page has the mode only", page()=="GRID 2 LEDS mode mono", page()); home(); turn("grid 2 leds",-1,2)
+  mapping(false); menu.init(); turn("grid 2 leds",0); press(); check("leds page: mode and pulse", page()=="GRID 2 LEDS mode mono pulse 3x", page()); home(); turn("grid 2 leds",-1,2)
   -- the controls page
   controls_page(); k(6,8); check("a fader key", page()=="GRID 2  mapping 6,8 param steps function fader length 4 keys low 1", page())
   params:set("loop",0); k(2,1); check("pressing chooses, doesn't play", params:get("loop")==0 and page()=="GRID 2  mapping 2,1 param loop function toggle clear K3", page())
@@ -602,11 +602,23 @@ do
   k(13,7); check("stops at high", params:get("fx_amt")==7, params:get("fx_amt")); blink(0); check("at high: up key dark", at(A,13,15)==2 and at(A,13,14)==8)
   for _=1,5 do k(13,6) end; check("stops at low", params:get("fx_amt")==2, params:get("fx_amt")); blink(0); check("at low: down key dark", at(A,13,14)==2)
   -- the pulse: faster the closer the param is to the key's end
+  check("pulse: 3x slower by default", M.leds()[6].pulse==3)
+  M.leds()[6].pulse = 1
   params:set("fx_amt",6); blink(0.25); local up_fast = at(A,13,15); local down_slow = at(A,13,14)
   check("closer to high: the up key pulses faster", up_fast < down_slow, up_fast.." "..down_slow)
   turn("grid 2 leds",1); blink(0); check("4-step: at rest mid", at(A,13,14)==8 and at(A,13,15)==8); blink(0.4); check("4-step: pulses to low", at(A,13,15)==4, at(A,13,15))
   turn("grid 2 leds",1); blink(0); check("mono: at rest on", at(A,13,14)==15); params:set("fx_amt",2); blink(0); check("mono: at an end dark", at(A,13,14)==0)
   turn("grid 2 leds",-1,2)
+  -- slower pulses, and steady
+  params:set("fx_amt",5); M.leds()[6].pulse = 3; blink(0); local r3 = at(A,13,14); blink(0.75); local h3 = at(A,13,14)
+  M.leds()[6].pulse = 1; blink(0.75); local h1 = at(A,13,14)
+  check("3x: slower to fade", h3 > h1, h3.." "..h1)
+  controls_page(); if M.ctl.sel[2] then menu.key(2,1) end; home(); turn("grid 2 leds",0); press()
+  local lp=menu.pages[#menu.pages]; for i,r in ipairs(lp.rows()) do if r.label=="pulse" then lp.pos=i end end
+  for _=1,10 do menu.enc(3,1) end; check("pulse: steady", page():find("pulse steady") and M.leds()[6].pulse==0, page())
+  for t=0,2,0.3 do blink(t); check("steady: no pulse", at(A,13,14)==8 and at(A,13,15)==8) end
+  menu.enc(3,-1); check("8x", page():find("pulse 8x")); for _=1,10 do menu.enc(3,-1) end; check("1x", page():find("pulse 1x") and M.leds()[6].pulse==1, page())
+  home()
   do
     local cos, slept = {}, {}
     clock = { run = function(f) cos[#cos+1] = coroutine.create(f) return #cos end, sleep = function(t) slept[#slept+1] = t coroutine.yield() end }
@@ -616,6 +628,31 @@ do
     check("faster the longer it is held", slept[1]==0.4 and math.abs(slept[2]-1/12)<1e-9 and math.abs(slept[#slept]-1/50)<1e-9, #slept)
     key(5,13,15,0); clock = nil
   end
+  -- K3 on param: another param for the same keys
+  do
+    controls_page(); if M.ctl.sel[2] then menu.key(2,1) end; k(13,6)
+    go("param"); press(); check("the param list", page():find("^MAP again 13,6") and page():find("K3 map   K2 back$"), page())
+    menu.key(2,1); check("K2: back, nothing changed", page():find("^GRID 2  mapping 13,6 param fx amt"), page())
+    go("param"); press(); go("level"); press(); local _, rc = fn_at(13,6)
+    check("another param, still a step pair", rc and rc.id=="level" and rc.fn=="step" and rc.x2==13 and rc.y2==7 and page():find("^GRID 2  mapping 13,6 param level"), page())
+    go("param"); press(); go("> fx"); press(); menu.key(2,1); check("K2: out of the group first", page():find("^MAP again 13,6"), page())
+    go("> fx"); press(); go("fx amt"); press(); check("and back", select(2,fn_at(13,6)).id=="fx_amt")
+    local _, c1 = fn_at(10,6); local fn1 = c1.fn; c1.fn = "toggle"
+    menu.key(2,1); k(10,6); go("param"); press(); go("level"); press(); check("a single key keeps its function", c1.id=="level" and c1.fn=="toggle", c1.fn)
+    go("param"); press(); go("go"); press(); check("unless the param can't have it", c1.id=="go" and c1.fn=="trigger", c1.fn)
+    go("param"); press(); go("> fx"); press(); go("fx route"); press(); c1.fn = fn1; M.save_controls(); home()
+    check("back as it was", c1.id=="fx_route" and c1.fn=="next")
+  end
+  -- the LED clock: stopped without the cleanup hook, it starts again
+  do
+    local ran = 0
+    clock = { threads = {}, run = function(f) local id = #clock.threads + 1; clock.threads[id] = f; ran = ran + 1; return id end, sleep = function() end }
+    hooks.script_post_init(); local first = ran
+    clock.threads = {}; hooks.script_post_init()
+    check("a stopped LED clock starts again", ran == first + 1, ran)
+    clock.threads = {}; key(5,1,16,1); key(5,1,16,0); check("also at a key press", ran == first + 2, ran)
+    clock = nil; M.ctl.ticker = nil
+  end
   -- the bottom line while a key waits
   mapping(true); controls_page(); k(9,7); check("list: bottom line", page():find("K3 map   K2 back, K3 stop$"), page())
   menu.key(2,1); menu.enc(2,1); press(); check("K3 on any row stops", not M.ctl.mapping[2]); home()
@@ -623,6 +660,53 @@ do
   -- playing a fader on the page never changes it
   controls_page(); k(1,3); key(5,1,11,1); key(5,5,11,1); key(5,5,11,0); key(5,1,11,0)
   local _, pf = fn_at(1,3); check("played on the page, same length", pf and pf.x2==8 and params:get("level")==4, pf and pf.x2); home()
+
+  -- the middle zone of a step pair: both keys pulse together
+  do
+    M.leds()[6].pulse = 1; params:set("fx_amt",5)
+    local same = true
+    for t=0,3,0.13 do blink(t); if at(A,13,14)~=at(A,13,15) then same=false end end
+    check("in the middle both keys pulse together", same)
+    params:set("fx_amt",3); local differ = false
+    for t=0,3,0.13 do blink(t); if at(A,13,14)~=at(A,13,15) then differ=true end end
+    check("outside the middle they don't", differ)
+    M.leds()[6].pulse = 0; params:set("fx_amt",5); blink(0); check("steady: brighter in the middle", at(A,13,14)==11 and at(A,13,15)==11, at(A,13,14))
+    params:set("fx_amt",3); blink(0); check("steady: rest outside", at(A,13,14)==8)
+    M.leds()[6].pulse = 3
+  end
+  -- fader slew and cycle
+  do
+    local _, fc = fn_at(1,3)
+    controls_page(); if M.ctl.sel[2] then menu.key(2,1) end; k(1,3)
+    local function rowval(label) local t=menu.pages[#menu.pages] for _,r in ipairs(t.rows()) do if r.label==label then return r.value() end end end
+    check("slew rows", rowval("slew")=="off" and rowval("sync")=="seconds" and rowval("cycle")=="needs slew", tostring(rowval("slew")))
+    go("cycle"); menu.enc(3,1); check("no cycle without slew", not fc.cycle)
+    go("slew"); for _=1,10 do menu.enc(3,1) end; check("slew 1 s", fc.slew==1 and page():find("slew 1 s"), page())
+    menu.enc(3,1); check("1.5 s", fc.slew==1.5); menu.enc(3,-1); check("back to 1 s", fc.slew==1)
+    menu.k3 = true; menu.enc(3,1); menu.k3 = nil; check("fine: a tenth of a step", math.abs(fc.slew-1.05)<1e-9, fc.slew); menu.enc(3,-1); check("and back to the list", fc.slew==1, fc.slew)
+    home()
+    params:set("level",0); T=100; k(8,3); check("slew: it doesn't jump", params:get("level")==0)
+    T=100.5; M.move(); check("half the time, half way", params:get("level")==4 or params:get("level")==3, params:get("level"))
+    k(1,3); check("another key: turns from where it is", M.ctl.move[fc] and M.ctl.move[fc].to==0)
+    T=101.5; M.move(); check("and arrives", params:get("level")==0 and not M.ctl.move[fc], params:get("level"))
+    -- beats and cycle
+    local B = 0
+    clock = { get_beats = function() return B end }
+    controls_page(); k(1,3); go("sync"); menu.enc(3,1); check("beats: 1 bar", fc.sync=="beat" and fc.slew==4 and page():find("slew 1 bar"), page())
+    go("cycle"); menu.enc(3,1); check("cycle on", fc.cycle and page():find("cycle on"), page()); home()
+    B=0; M.move(); check("a bar line: low", params:get("level")==0)
+    B=2; M.move(); check("half a bar: high", params:get("level")==7)
+    B=3; M.move(); check("and down", params:get("level")==4 or params:get("level")==3, params:get("level"))
+    B=4; M.move(); check("next bar line: low", params:get("level")==0)
+    B=10; M.move(); check("at high", params:get("level")==7)
+    k(1,3); check("a key: it jumps there", params:get("level")==0)
+    B=11; M.move(); check("and cycles on, up", params:get("level")==4 or params:get("level")==3, params:get("level"))
+    controls_page(); k(1,3); go("sync"); menu.enc(3,-1); check("seconds, with Hz", fc.slew==1 and page():find("slew 1 s  1 Hz"), page()); home()
+    M.save_controls(); M.ctl.maps={}; hooks.script_post_init(); local _, f2 = fn_at(1,3)
+    check("saved", f2 and f2.slew==1 and f2.cycle and f2.sync==nil, f2 and tostring(f2.slew))
+    controls_page(); k(1,3); go("slew"); for _=1,20 do menu.enc(3,-1) end; check("slew off: no cycle", f2.slew==nil and f2.cycle==nil and rowval("cycle")=="needs slew", page())
+    home(); clock = nil; M.save_controls()
+  end
 
   -- clear all, with K3 twice
   do

@@ -11,7 +11,7 @@ local mod = require 'core/mods'
 local tabutil = require 'tabutil'
 local textentry = require 'textentry'
 
-local VERSION = "0.8.1"
+local VERSION = "0.8.4"
 local NAME = mod.this_name or "kollektiv"
 local PORTS = 4       -- norns has four grid ports
 local FIRST_ID = 9000 -- device ids of the parts (real devices count from 1)
@@ -54,6 +54,8 @@ local FIRST_128 = layouts_of(128)[1]
 -- 0 off: as they are. 1 4-step: three steps, each from a level of its own.
 -- 2 mono: every led is on or off
 local LED_MODES = { [0] = "off", "4-step", "mono" }
+-- how much slower than the first speed step pairs pulse. 0: steady
+local PULSES = { 1, 2, 3, 4, 6, 8, 0 }
 local STEP_LEVELS = { low = 4, mid = 8, high = 15 } -- what is sent for a step
 -- the led settings of grids that map controls, after the ones of the ports
 local CTL_SLOT = PORTS + 2
@@ -125,7 +127,7 @@ end
 
 local function default_leds()
   local t = {}
-  for i = 1, CTL_SLOT do t[i] = { mode = 0, low = 1, mid = 5, high = 12, on = 1 } end
+  for i = 1, CTL_SLOT do t[i] = { mode = 0, low = 1, mid = 5, high = 12, on = 1, pulse = 3 } end
   return t
 end
 
@@ -163,6 +165,7 @@ local function read_led(led, s)
   if type(s) ~= "table" then return end
   led.mode = whole(s.mode, 0, 2) or led.mode
   led.on = whole(s.on, 1, 15) or led.on
+  if tabutil.contains(PULSES, s.pulse) then led.pulse = s.pulse end
   local low, mid, high = whole(s.low, 1, 13), whole(s.mid, 2, 14), whole(s.high, 3, 15)
   if low and mid and high and low < mid and mid < high then
     led.low, led.mid, led.high = low, mid, high
@@ -569,7 +572,7 @@ local NOTE_NAMES = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#",
 -- sounding[notes][key] = the MIDI note that key plays now, so it is ended
 -- with the same note. want_notes: notes that wait for their top right key
 local ctl = { maps = {}, mapping = {}, sel = {}, pressed = {}, prev = {}, held = {}, rep = {}, last = {},
-  sounding = {} }
+  sounding = {}, move = {}, cyc = {} }
 local now = function() local ok, t = pcall(util.time) return ok and t or os.clock() end
 
 local function redraw_menu()
@@ -934,6 +937,7 @@ local function save_controls()
       for _, c in ipairs(l) do
         table.insert(t[id][n], { x = c.x, y = c.y, x2 = c.x2, y2 = c.y2, id = c.id, index = c.index,
           fn = c.fn, value = c.value, lo = c.lo, hi = c.hi, size = c.size,
+          slew = c.slew, sync = c.sync, cycle = c.cycle,
           scale = c.scale, root = c.root, oct = c.oct, rowstep = c.rowstep, high = c.high, low = c.low,
           spread = c.spread, port = c.port, ch = c.ch, voice = c.voice, out = c.fn == "notes" and 2 or nil })
       end
@@ -979,6 +983,16 @@ local function read_control(s)
     local lo, hi = tonumber(s.lo) or 0, tonumber(s.hi) or 1
     if lo >= 0 and hi <= 1 and lo < hi then c.lo, c.hi = lo, hi end
     if s.fn == "step" then c.size = whole(s.size, 1, 20) end
+    if s.fn == "fader" then
+      if s.sync == "beat" then c.sync = "beat" end
+      local v = tonumber(s.slew)
+      if v then
+        if c.sync == "beat" then
+          if tabutil.contains(NB.BEATS, v) then c.slew = v end
+        elseif v >= NB.SECS[1] and v <= NB.SECS[#NB.SECS] then c.slew = v end
+      end
+      c.cycle = c.slew and s.cycle == true or nil
+    end
   end
   return c
 end
@@ -1085,8 +1099,107 @@ local function play(c, i, z)
   elseif c.fn == "set" then set_raw(p, c.value)
   elseif c.fn == "fader" then
     local lo, hi = c.lo or 0, c.hi or 1
-    set_raw(p, lo + (hi - lo) * i / (#cells(c) - 1))
+    local to = lo + (hi - lo) * i / (#cells(c) - 1)
+    local t = NB.time(c)
+    if c.slew and c.cycle then
+      -- it jumps to the key and cycles on from there, going up
+      set_raw(p, to)
+      ctl.cyc[c] = t - (hi > lo and (to - lo) / (hi - lo) or 0) / 2 * c.slew
+    elseif c.slew then
+      local m = ctl.move[c]
+      ctl.move[c] = { to = to, pos = m and m.pos or raw(p), t = t }
+    else
+      ctl.move[c] = nil
+      set_raw(p, to)
+    end
   end
+end
+
+-- slew and cycle: a fader moves on its own. the time of a fader is in
+-- seconds, or in beats of the norns clock, so it follows the tempo
+function NB.time(c)
+  if c.sync == "beat" then
+    local ok, b = pcall(clock.get_beats)
+    if ok and type(b) == "number" then return b end
+  end
+  return now()
+end
+
+function NB.move_tick()
+  for _, part in ipairs(parts) do
+    if part.controls then
+      for _, c in ipairs(list(part.n)) do
+        if c.fn == "fader" and c.slew and (c.cycle or ctl.move[c]) then
+          local p = param_of(c)
+          if allowed(p, "fader") then
+            local lo, hi, t = c.lo or 0, c.hi or 1, NB.time(c)
+            if c.cycle then
+              -- a triangle: up in the first half of the cycle, down in the second.
+              -- in beats it starts on a bar line
+              if not ctl.cyc[c] then ctl.cyc[c] = c.sync == "beat" and 0 or t end
+              local ph = ((t - ctl.cyc[c]) % c.slew) / c.slew
+              local x = ph < 0.5 and ph * 2 or 2 - ph * 2
+              set_raw(p, lo + (hi - lo) * x)
+            else
+              -- the whole fader, low to high, takes the slew time
+              local m = ctl.move[c]
+              local dt = math.max(t - m.t, 0)
+              m.t = t
+              local d = math.abs(hi - lo) / c.slew * dt
+              if m.pos < m.to then m.pos = math.min(m.pos + d, m.to) else m.pos = math.max(m.pos - d, m.to) end
+              set_raw(p, m.pos)
+              if m.pos == m.to then ctl.move[c] = nil end
+            end
+          end
+        end
+      end
+    end
+  end
+end
+
+-- the times slew can have: seconds, and beats (a bar is 4)
+NB.SECS = {}
+for i = 1, 10 do NB.SECS[#NB.SECS + 1] = i / 10 end
+for i = 3, 20 do NB.SECS[#NB.SECS + 1] = i / 2 end
+for i = 3, 12 do NB.SECS[#NB.SECS + 1] = i * 5 end
+for i = 3, 10 do NB.SECS[#NB.SECS + 1] = i * 30 end
+NB.BEATS = { 0.25, 0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256 }
+
+function NB.slew_text(c)
+  local v = c.slew
+  if not v then return "off" end
+  if c.sync == "beat" then
+    local notes = { [0.25] = "1/16", [0.5] = "1/8", [1] = "1/4", [2] = "1/2" }
+    return notes[v] or (v / 4 == 1 and "1 bar" or string.format("%g", v / 4) .. " bars")
+  end
+  local t = v < 60 and (string.format("%g", util.round(v, 0.01)) .. " s")
+    or (string.format("%g", util.round(v / 60, 0.01)) .. " min")
+  if c.cycle then t = t .. "  " .. string.format("%.3g", 1 / v) .. " Hz" end
+  return t
+end
+
+-- E3 on slew: the next time in the list. fine (K3 held): a tenth of a step
+function NB.change_slew(c, d, fine)
+  local l = c.sync == "beat" and NB.BEATS or NB.SECS
+  local v = c.slew
+  if fine and v and c.sync ~= "beat" then
+    local i = 1
+    while l[i + 1] and l[i + 1] <= v do i = i + 1 end
+    local gap = (l[i + 1] or l[i]) - l[i]
+    if gap == 0 then gap = l[i] - l[i - 1] end
+    c.slew = util.clamp(util.round(v + d * gap / 10, 0.001), l[1], l[#l])
+  else
+    -- off is before the first time
+    local i = 0
+    if v then
+      i = 1
+      while l[i + 1] and l[i + 1] <= v + 0.0001 do i = i + 1 end
+      if d < 0 and l[i] < v - 0.0001 then i = i + 1 end
+    end
+    i = util.clamp(i + d, 0, #l)
+    c.slew = i > 0 and l[i] or nil
+  end
+  ctl.move[c], ctl.cyc[c] = nil, nil
 end
 
 -- the levels of a grid in its led mode. idle: a key that only does
@@ -1095,12 +1208,17 @@ end
 -- 16 levels can be used
 local function levels(n)
   local mode = led_cfg(n).mode
-  if mode == 2 then return { low = 0, mid = 15, high = 15, idle = 0, rest = 15, dark = 0, same = 15 } end
-  if mode == 1 then
-    return { low = STEP_LEVELS.low, mid = STEP_LEVELS.mid, high = STEP_LEVELS.high, idle = STEP_LEVELS.mid,
+  local L
+  if mode == 2 then L = { low = 0, mid = 15, high = 15, idle = 0, rest = 15, dark = 0, same = 15 }
+  elseif mode == 1 then
+    L = { low = STEP_LEVELS.low, mid = STEP_LEVELS.mid, high = STEP_LEVELS.high, idle = STEP_LEVELS.mid,
       rest = STEP_LEVELS.mid, dark = STEP_LEVELS.low, same = STEP_LEVELS.high }
+  else
+    L = { low = 4, mid = 9, high = 15, idle = 9, rest = 8, dark = 2, same = 12, smooth = true }
   end
-  return { low = 4, mid = 9, high = 15, idle = 9, rest = 8, dark = 2, same = 12, smooth = true }
+  -- how much slower step pairs pulse. 0: steady
+  L.pulse = led_cfg(n).pulse or 3
+  return L
 end
 
 local function play_level(c, i, L)
@@ -1119,7 +1237,14 @@ local function play_level(c, i, L)
     if (i == 0 and at <= lo + 0.0005) or (i == 1 and at >= hi - 0.0005) then return L.dark end
     local part = util.clamp((at - lo) / (hi - lo), 0, 1)
     local close = i == 1 and part or 1 - part
-    local period = 1.6 - 1.3 * close
+    -- in the middle both keys pulse at one speed, together. steady: brighter
+    local middle = part >= 0.47 and part <= 0.53
+    if middle then close = 0.5 end
+    if L.pulse == 0 then
+      if middle then return L.smooth and 11 or L.high end
+      return L.rest
+    end
+    local period = (1.6 - 1.3 * close) * L.pulse
     local phase = (now() % period) / period
     if L.smooth then return util.round(L.rest - (L.rest - L.dark) * (0.5 - 0.5 * math.cos(phase * 2 * math.pi))) end
     return phase < 0.5 and L.rest or L.dark
@@ -1222,7 +1347,7 @@ end
 local function make_fader(n, c, x2, y2, kind)
   kind = kind or "fader"
   if c.id and not allowed(param_of(c), kind) then return end
-  if c.fn ~= kind then c.lo, c.hi, c.size = nil, nil, nil end
+  if c.fn ~= kind then c.lo, c.hi, c.size, c.slew, c.sync, c.cycle = nil, nil, nil, nil, nil, nil end
   if ctl.prev[c] then play(c, 0, 0) end
   c.x2, c.y2, c.fn = x2, y2, kind
   remove_controls(n, (covered(n, cells(c), c)))
@@ -1601,8 +1726,10 @@ end
 -- same row or same column, but not the same key
 local function in_line(ax, ay, bx, by) return (ax == bx) ~= (ay == by) end
 
+local start_ticks
 local function ctl_key(part, x, y, z)
   local n = part.n
+  start_ticks()
   local k = n * 1000 + x + (y - 1) * 16
   if z == 0 then
     -- the release goes to the control the press went to
@@ -1700,13 +1827,25 @@ local function set_mapping(n, on)
   draw_part(n)
 end
 
-local function start_ticks()
+function start_ticks()
+  -- a clock that was stopped without the cleanup hook (Verdandi's plugin
+  -- clears the clocks at its start without it) is started again
+  if ctl.ticker and type(clock) == "table" and type(clock.threads) == "table" and not clock.threads[ctl.ticker] then
+    klog("the LED clock had stopped: started again")
+    ctl.ticker = nil
+  end
   if ctl.ticker or not (clock and clock.run) then return end
   local ok, id = pcall(clock.run, function()
+    local draw = false
     while true do
-      clock.sleep(1 / 15)
-      local ok, err = pcall(draw_all)
-      if not ok then print("kollektiv: controls: " .. tostring(err)) end
+      clock.sleep(1 / 30)
+      local ok, err = pcall(NB.move_tick)
+      if not ok then print("kollektiv: slew: " .. tostring(err)) end
+      draw = not draw
+      if draw then
+        ok, err = pcall(draw_all)
+        if not ok then print("kollektiv: controls: " .. tostring(err)) end
+      end
     end
   end)
   if ok then ctl.ticker = id else print("kollektiv: no clock for controls: " .. tostring(id)) end
@@ -2410,8 +2549,20 @@ local function led_rows(n)
   local c = led_cfg(n)
   local rows = { { label = "mode", value = function() return LED_MODES[c.mode] end,
     change = function(d) set_led(n, "mode", util.clamp(c.mode + d, 0, 2)) end } }
-  -- controls are drawn with the levels of the mode
-  if part_cfg(n).controls then return rows end
+  -- controls are drawn with the levels of the mode. step pairs pulse
+  -- slower, or not at all
+  if part_cfg(n).controls then
+    rows[#rows + 1] = { label = "pulse",
+      value = function()
+        local v = c.pulse or 3
+        return v == 0 and "steady" or v .. "x"
+      end,
+      change = function(d)
+        local i = tabutil.key(PULSES, c.pulse or 3) or 3
+        set_led(n, "pulse", PULSES[util.clamp(i + d, 1, #PULSES)])
+      end }
+    return rows
+  end
   local function add(name, lo, hi, last)
     rows[#rows + 1] = { label = name,
       value = function() return range(c[name], last) end,
@@ -2548,6 +2699,37 @@ end
 
 local function key_text(x, y) return x .. "," .. y end
 
+-- the params of the script as PARAMS shows them, to map what waits (w) to
+-- one with K3. pick: what K3 does with the param
+local function param_rows(page, w, rows, pick)
+  local entries = param_entries(page.group)
+  if #entries == 0 then rows[#rows + 1] = { label = "no params" } end
+  for _, e in ipairs(entries) do
+    local q = e.p
+    if q.t == 7 then
+      rows[#rows + 1] = { label = "> " .. tostring(q.name or q.id or "group"):sub(1, 20),
+        press = function()
+          page.back_to = page.pos
+          page.group, page.pos = e.i, 1
+        end }
+    elseif q.t == 0 then
+      rows[#rows + 1] = { label = tostring(q.name or ""):sub(1, 22) }
+    else
+      local bad = misfit(w, q)
+      rows[#rows + 1] = { label = tostring(q.name or q.id or ""):sub(1, 14),
+        value = function()
+          if bad then return bad end
+          local ok, v = pcall(q.string, q)
+          return ok and tostring(v):sub(1, 10) or ""
+        end,
+        press = function()
+          if not bad then pick(q) end
+        end }
+    end
+  end
+  return rows
+end
+
 -- guided mapping: each step says what to do next
 function mapping_rows(n, page)
   page.mark = true
@@ -2615,32 +2797,7 @@ function mapping_rows(n, page)
         draw_part(n)
       end }
   end
-  local entries = param_entries(page.group)
-  if #entries == 0 then rows[#rows + 1] = { label = "no params" } end
-  for _, e in ipairs(entries) do
-    local q = e.p
-    if q.t == 7 then
-      rows[#rows + 1] = { label = "> " .. tostring(q.name or q.id or "group"):sub(1, 20),
-        press = function()
-          page.back_to = page.pos
-          page.group, page.pos = e.i, 1
-        end }
-    elseif q.t == 0 then
-      rows[#rows + 1] = { label = tostring(q.name or ""):sub(1, 22) }
-    else
-      local bad = misfit(w, q)
-      rows[#rows + 1] = { label = tostring(q.name or q.id or ""):sub(1, 14),
-        value = function()
-          if bad then return bad end
-          local ok, v = pcall(q.string, q)
-          return ok and tostring(v):sub(1, 10) or ""
-        end,
-        press = function()
-          if not bad then map_waiting(q) end
-        end }
-    end
-  end
-  return rows
+  return param_rows(page, w, rows, map_waiting)
 end
 
 -- the settings of the notes are in PARAMS
@@ -2711,6 +2868,26 @@ local function control_rows(n, page)
     return rows
   end
   if c.fn == "notes" then return notes_rows(n, c, page) end
+  -- K3 on param: the mapping gets another param from the list
+  if page.remap ~= c then page.remap = nil end
+  if page.remap then
+    page.title = "MAP again " .. key_text(c.x, c.y)
+    page.footer = "K3 map   K2 back"
+    local w = { n = n, c = c, x = c.x, y = c.y, x2 = c.x2, y2 = c.y2 }
+    return param_rows(page, w, {}, function(q)
+      -- the function stays when the new param has it
+      local fn = c.fn
+      ctl.waiting = w
+      map_waiting(q)
+      ctl.waiting = nil
+      if c.fn ~= fn and not c.x2 and allowed(q, fn) then
+        c.fn = fn
+        save_controls()
+        draw_part(n)
+      end
+      page.remap, page.group, page.pos = nil, nil, 1
+    end)
+  end
   page.title = "GRID " .. n .. "  mapping " .. c.x .. "," .. c.y
   -- a function that was picked but not given goes with the key it was for
   if page.pick_for ~= c then page.pick, page.pick_for = nil, c end
@@ -2721,7 +2898,11 @@ local function control_rows(n, page)
   local rows = {
     { label = "param", value = function()
       return p and tostring(p.name or c.id):sub(1, 16) or c.id:sub(1, 8) .. " (missing)"
-    end },
+    end,
+      press = function()
+        page.remap, page.group, page.pos = c, nil, 1
+        ctl.want_end = nil
+      end },
     { label = "function", value = function()
         if page.pick then return FN_NAMES[page.pick] .. " *" end
         return FN_NAMES[want and want.kind or c.fn]
@@ -2756,6 +2937,32 @@ local function control_rows(n, page)
         change = function(d, fine) change_range(c, p, "lo", d, fine) end }
       rows[#rows + 1] = { label = "high", value = function() return value_text(p, c.hi or 1) end,
         change = function(d, fine) change_range(c, p, "hi", d, fine) end }
+      rows[#rows + 1] = { label = "slew", value = function() return NB.slew_text(c) end,
+        change = function(d, fine)
+          NB.change_slew(c, d, fine)
+          if not c.slew then c.cycle = nil end
+          save_controls()
+        end }
+      rows[#rows + 1] = { label = "sync", value = function() return c.sync == "beat" and "beats" or "seconds" end,
+        change = function(d)
+          local new = d > 0 and "beat" or nil
+          if new == c.sync then return end
+          c.sync = new
+          -- a time in the other unit
+          if c.slew then c.slew = new and 4 or 1 end
+          ctl.move[c], ctl.cyc[c] = nil, nil
+          save_controls()
+        end }
+      rows[#rows + 1] = { label = "cycle", value = function()
+          if not c.slew then return "needs slew" end
+          return c.cycle and "on" or "off"
+        end,
+        change = function(d)
+          if not c.slew then return end
+          c.cycle = d > 0 or nil
+          ctl.move[c], ctl.cyc[c] = nil, nil
+          save_controls()
+        end }
     end
   end
   if c.fn == "step" and p and not want then
@@ -2816,6 +3023,15 @@ local function open_controls(n)
         return true
       end
       return false
+    end
+    -- the param list: out of a group, then back to the mapping's page
+    if page.remap then
+      if page.group then
+        page.group, page.pos = nil, page.back_to or 1
+      else
+        page.remap, page.pos = nil, 1
+      end
+      return true
     end
     if not ctl.sel[n] then return false end
     ctl.sel[n], ctl.sel_key = nil, nil
@@ -3130,4 +3346,4 @@ return { menu = menu, main = main, leds = grid_leds, parts = function() return p
   config = function() return cfg end, presets = function() return presets end,
   ctl = ctl, draw = draw_all, set_now = function(f) now = f end,
   pending = function() return pending end, save_controls = function() save_controls() end,
-  read_control = function(s) return read_control(s) end }
+  read_control = function(s) return read_control(s) end, move = function() NB.move_tick() end }
