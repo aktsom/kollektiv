@@ -171,8 +171,10 @@ and delete ask for a second K3.
 
 ## Good to know
 
-- Some scripts and mods only look for grids when a script starts. If one doesn't find
-  its grid, load the script again.
+- Some scripts only look at the grid when they load (ndls picks its layout then). If
+  the grid is split while such a script loads, or just after, kollektiv loads the
+  script once more, 2 seconds after it started. If a script still doesn't find its
+  grid, load it again.
 - Another grid on a port kollektiv uses moves to the next free port, and gets its port
   back when kollektiv is off.
 - Don't use kollektiv together with the combiner mod.

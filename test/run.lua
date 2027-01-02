@@ -77,11 +77,23 @@ check("the 256 is hidden", grid.devices[1]==nil)
 local g1, g2, g3 = grid.connect(1), grid.connect(2), grid.connect(3)
 check("sizes", g1.cols==16 and g1.rows==8 and g2.cols==16 and g2.rows==8 and g3.cols==16)
 
--- a grid that comes and goes, as in the Verdandi plug-in: it is split when it stays
+-- a grid that comes and goes, as in the Verdandi plug-in: it is split when it
+-- stays. a script that looked for its grid before the split is loaded again once
 do
-  local cos = {}
+  local cos, loads = {}, {}
   clock = { run = function(f) cos[#cos + 1] = coroutine.create(f) return #cos end, sleep = function() coroutine.yield() end }
   local function tick() for _, co in ipairs(cos) do if coroutine.status(co) ~= "dead" then assert(coroutine.resume(co)) end end end
+  norns.state = norns.state or {}; local old_script, old_sc = norns.state.script, norns.script
+  norns.state.script = "/home/we/dust/code/ndls/ndls.lua"
+  norns.script = { load = function(f) loads[#loads+1] = f end }
+  local TT = 400; M.set_now(function() return TT end)
+  local timers = {}
+  local old_metro = metro
+  metro = { init = function(f, t, c) local m = { event = f, id = #timers + 1, started = false }
+      function m:start() self.started = true end; timers[#timers + 1] = m; return m end,
+    free = function(id) timers[id].freed = true end }
+  -- the timers that run: 2.5 s of time goes by
+  local function wait() TT = TT + 2.5; for _, m in ipairs(timers) do if m.started and not m.freed then m.event() end end end
   check("split before", names():find("^kollektiv 1|kollektiv 2|"), names())
   unplug(1,A); check("unplugged", not names():find("kollektiv") and grid.devices[1]==nil, names())
   local sent, rot = A.sent, A.rot; A.rot = 3
@@ -91,9 +103,34 @@ do
   tick(); check("its wait ends without a split", not names():find("kollektiv"))
   plug(1, A, "m256", "monome 256"); tick(); tick()
   check("split when it stayed", M.pending()==nil and names():find("^kollektiv 1|kollektiv 2|") and A.rot==0, names())
+  check("no script was loading: not loaded again", #loads==0)
   -- a script change stops every clock: the wait starts again then
   unplug(1,A); plug(1, A, "m256", "monome 256"); cos = {}; hooks.script_post_init(); tick(); tick()
   check("waits again after a script change", names():find("^kollektiv 1|kollektiv 2|"), names())
+  -- the split comes while the script loads (its file ran, its engine loads)
+  TT = 500; unplug(1,A); hooks.script_pre_init(); TT = 501
+  plug(1, A, "m256", "monome 256"); tick(); tick()
+  check("split while the script loads: not loaded again yet", #loads==0 and M.ctl.reload_wanted)
+  TT = 503; hooks.script_post_init(); tick(); tick()
+  check("not at once when it is done", #loads==0 and not M.ctl.reload_wanted, #loads)
+  TT = TT + 1; for _, m in ipairs(timers) do if not m.freed then m.event() end end
+  check("not after 1 s", #loads==0)
+  norns.script.load_pending = { engine = "x" }; wait(); check("not while an engine loads", #loads==0)
+  norns.script.load_pending = nil; wait()
+  check("2 s after it started: loaded again, by a timer", #loads==1 and loads[1]:find("ndls") and timers[#timers].freed, #loads)
+  TT = 520; hooks.script_pre_init(); TT = 521; hooks.script_post_init(); tick(); tick(); wait()
+  check("the load again: not again", #loads==1, #loads)
+  -- the split comes just after the script started
+  TT = 600; hooks.script_pre_init(); TT = 601; hooks.script_post_init(); unplug(1,A); TT = 602; plug(1, A, "m256", "monome 256"); tick(); tick(); tick(); wait()
+  check("split just after the script started: loaded again", #loads==2, #loads)
+  TT = 606; unplug(1,A); plug(1, A, "m256", "monome 256"); tick(); tick(); tick(); wait()
+  check("not again within 10 s", #loads==2, #loads)
+  TT = 700; unplug(1,A); plug(1, A, "m256", "monome 256"); tick(); tick(); tick(); wait()
+  check("not when the script started long before", #loads==2, #loads)
+  TT = 800; hooks.script_pre_init(); TT = 801; hooks.script_post_init(); unplug(1,A); TT = 801.5; plug(1, A, "m256", "monome 256"); tick(); tick(); tick()
+  norns.state.script = "/home/we/dust/code/other/other.lua"; wait()
+  check("another script loaded meanwhile: not loaded again", #loads==2 and timers[#timers].freed, #loads)
+  norns.state.script, norns.script, metro = old_script, old_sc, old_metro
   clock = nil
 end
 

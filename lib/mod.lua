@@ -11,7 +11,7 @@ local mod = require 'core/mods'
 local tabutil = require 'tabutil'
 local textentry = require 'textentry'
 
-local VERSION = "0.8.4"
+local VERSION = "0.8.7"
 local NAME = mod.this_name or "kollektiv"
 local PORTS = 4       -- norns has four grid ports
 local FIRST_ID = 9000 -- device ids of the parts (real devices count from 1)
@@ -2134,17 +2134,65 @@ end
 
 -- a grid that was just added is split when it has stayed for a moment. the
 -- Verdandi plug-in drops a grid that is written to right after it was added,
--- and finds it again half a second later, again and again
+-- and finds it again half a second later, again and again (seen again with
+-- 0.8.5, which split at once)
 local SPLIT_WAIT = 0.5
 local pending = nil
+
+-- a script that looked for its grid before the split (ndls does it when its
+-- file runs) is loaded again once, so it sees the parts. ctl.file_at: when
+-- the file of the script ran (script_pre_init comes right after), ctl.loaded_at:
+-- when it had started. a split while the script still loads waits for it to
+-- be done. at most once in 10 s, so a grid that comes and goes can't load a
+-- script again and again
+function NB.do_reload()
+  local st = norns.state and norns.state.script
+  if type(st) ~= "string" or st == "" then return end
+  local S = norns.script
+  if not (S and S.load) then return end
+  local t = now()
+  if ctl.last_reload and t - ctl.last_reload < 10 then return end
+  ctl.last_reload = t
+  -- 2 s after the script started, when Verdandi loads no engine. a timer,
+  -- as the menu does it: a load stops every clock, the one it runs in too
+  local m = rawget(_G, "metro")
+  local tm = m and m.init and m.init(function() end, 0.2, -1)
+  if not tm then return end
+  local began = now()
+  tm.event = function()
+    if norns.state.script ~= st then
+      pcall(m.free, tm.id)
+      return
+    end
+    if now() - began < 2 or (S.load_pending and now() - began < 10) then return end
+    pcall(m.free, tm.id)
+    klog("the script looked for its grid before the split: loaded again", st)
+    print("kollektiv: " .. st .. " loaded again, so it sees the split grid")
+    local ok, err = pcall(S.load, st)
+    if not ok then print("kollektiv: " .. tostring(err)) end
+  end
+  tm:start()
+end
+
+function NB.reload_script()
+  if not ctl.file_at then return end
+  if not ctl.loaded_at or ctl.loaded_at < ctl.file_at then
+    -- the script still loads: it is loaded again when it is done
+    klog("split while the script loads: it will be loaded again")
+    ctl.reload_wanted = true
+  elseif now() - ctl.loaded_at <= 3 then
+    NB.do_reload()
+  end
+end
 
 local function split_pending()
   local p = pending
   pending = nil
   if not p then return end
   if cfg.split and not src and wanted(p.name .. " " .. p.serial, split_size(p.name, p.dev)) then
-    klog("steady, split now", p.id)
+    klog("split now", p.id)
     start_split(p.id, p.serial, p.name, p.dev)
+    NB.reload_script()
   else
     orig.add(p.id, p.serial, p.name, p.dev)
   end
@@ -2504,15 +2552,27 @@ mod.hook.register("script_post_init", "kollektiv controls", function()
   if not cfg then return end
   -- norns stopped the clock of a grid that was waiting when the script changed
   if pending then wait_for(pending) end
+  ctl.loaded_at = now()
+  klog("script started", norns.state and norns.state.script or "")
   load_controls()
   start_ticks()
   draw_all()
+end)
+
+-- the file of a script has run: from here it may have looked for its grid
+mod.hook.register("script_pre_init", "kollektiv", function()
+  ctl.file_at, ctl.reload_wanted = now(), nil
+  klog("script file loaded", norns.state and norns.state.script or "")
 end)
 
 -- the notes of the script in PARAMS. the name sorts last, so the script and
 -- other mods (sidvagn) have added the params of nb voices by now
 mod.hook.register("script_post_init", "~kollektiv notes", function()
   if not cfg then return end
+  if ctl.reload_wanted then
+    ctl.reload_wanted = nil
+    NB.do_reload()
+  end
   local ok, err = pcall(add_notes_params)
   if not ok then print("kollektiv: notes params: " .. tostring(err)) end
 end)
