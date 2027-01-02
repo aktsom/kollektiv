@@ -93,6 +93,46 @@ closer the param is to that key's end, and the key at an end goes steady dark. W
 mapping, keys blink to show what they are: steady for switches, slow for single presses,
 fast for faders and step pairs.
 
+## Notes
+
+A map-controls part can also have one rectangle of keys that plays MIDI notes, like a
+keyboard. The rest of the part can still be mapped.
+
+**To make it:** start mapping, press the key that will be the lower-left corner (it plays
+the root), choose `notes` at the top of the list, then press the top-right key. K2 goes
+back. Doing it again moves the notes and keeps their settings.
+
+Notes go up by scale steps from left to right, and each row up starts a row step higher.
+Roots are lit, and a key is full while it plays.
+
+**Settings** are in PARAMS, in the group **kollektiv notes**, under **grid N notes**.
+They can be MIDI mapped, or mapped to keys of kollektiv itself (a step pair on octave,
+say). They are saved by kollektiv for each script, layout and part, not in PSETs.
+
+- **voice**: an installed nb voice, or off.
+- **midi out**: a port from SYSTEM > DEVICES > MIDI, or off. With both on, each note
+  plays on both.
+- **channel**: for midi out.
+- **scale**: 20 scales, from chromatic and the modes to pentatonics, blues and more
+  (default dorian).
+- **root** (default C) and **octave** (default 3, so the root plays C3, MIDI note 60).
+- **row step**: continue, 3rd, 4th (default), 5th or octave.
+- **high**, **low** and **spread**: velocity. At 0 % spread every note plays at high,
+  at 100 % it is random between low and high.
+
+**nb voices:** the settings of the voice follow right after the kollektiv group. If the
+script or another mod uses nb too, the voice settings are theirs and saved in their
+PSETs; otherwise kollektiv saves them. A voice used by both plays notes from both, with
+one set of settings.
+
+While a key is held, the other keys with the same note light up too.
+
+To clear the notes, open **grid N controls**, press a key of the notes, and K3 twice
+on **clear**.
+
+Changing a setting, moving the notes, changing the layout or the script ends every
+note that plays, so nothing hangs.
+
 ## LEDs
 
 Set **grid N leds** to match your grid:

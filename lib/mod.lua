@@ -11,7 +11,7 @@ local mod = require 'core/mods'
 local tabutil = require 'tabutil'
 local textentry = require 'textentry'
 
-local VERSION = "0.6.10"
+local VERSION = "0.8.1"
 local NAME = mod.this_name or "kollektiv"
 local PORTS = 4       -- norns has four grid ports
 local FIRST_ID = 9000 -- device ids of the parts (real devices count from 1)
@@ -531,12 +531,45 @@ local MAP_LOOK = { toggle = { "high" }, hold = { "mid" }, trigger = { "high", "s
   next = { "mid", "slow" }, set = { "low", "slow" }, step = { "mid", "fast" }, fader = { "high", "fast" } }
 local T = { number = 1, option = 2, control = 3, taper = 5, trigger = 6, binary = 9 }
 
+-- notes: a rectangle of keys that plays MIDI notes. x, y is its lower left
+-- key, which is the root, and x2, y2 its top right key
+local SCALES = { dorian = 4,
+  { "chromatic", { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 } },
+  { "major", { 0, 2, 4, 5, 7, 9, 11 } },
+  { "minor", { 0, 2, 3, 5, 7, 8, 10 } },
+  { "dorian", { 0, 2, 3, 5, 7, 9, 10 } },
+  { "phrygian", { 0, 1, 3, 5, 7, 8, 10 } },
+  { "lydian", { 0, 2, 4, 6, 7, 9, 11 } },
+  { "mixolydian", { 0, 2, 4, 5, 7, 9, 10 } },
+  { "locrian", { 0, 1, 3, 5, 6, 8, 10 } },
+  { "harmonic minor", { 0, 2, 3, 5, 7, 8, 11 } },
+  { "melodic minor", { 0, 2, 3, 5, 7, 9, 11 } },
+  { "phrygian dominant", { 0, 1, 4, 5, 7, 8, 10 } },
+  { "hungarian minor", { 0, 2, 3, 6, 7, 8, 11 } },
+  { "major pentatonic", { 0, 2, 4, 7, 9 } },
+  { "minor pentatonic", { 0, 3, 5, 7, 10 } },
+  { "blues", { 0, 3, 5, 6, 7, 10 } },
+  { "major blues", { 0, 2, 3, 4, 7, 9 } },
+  { "whole tone", { 0, 2, 4, 6, 8, 10 } },
+  { "diminished w-h", { 0, 2, 3, 5, 6, 8, 9, 11 } },
+  { "diminished h-w", { 0, 1, 3, 4, 6, 7, 9, 10 } },
+  { "hirajoshi", { 0, 2, 3, 7, 8 } },
+}
+local ROW_STEPS = { "continue", "3rd", "4th", "5th", "octave" }
+-- the interval of a row step in semitones. a scale uses its step that is
+-- closest, so a row a 4th up is 3 steps in dorian and 2 in a pentatonic
+SCALES.row_semis = { 0, 3.5, 5, 7, 12 }
+local NOTE_NAMES = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" }
+
 -- maps[layout id][part] = list of {x, y, x2, y2, id, fn, value, lo, hi}. x2, y2
 -- is the end key of a fader and lo, hi its range, or the up key of a step pair
 -- (x, y is down), value the raw value (0-1) that "set value" sets.
 -- waiting: the key that is mapped by the next param that is turned.
 -- want_end: a fader that waits for its end key to be pressed
-local ctl = { maps = {}, mapping = {}, sel = {}, pressed = {}, prev = {}, held = {}, rep = {}, last = {} }
+-- sounding[notes][key] = the MIDI note that key plays now, so it is ended
+-- with the same note. want_notes: notes that wait for their top right key
+local ctl = { maps = {}, mapping = {}, sel = {}, pressed = {}, prev = {}, held = {}, rep = {}, last = {},
+  sounding = {} }
 local now = function() local ok, t = pcall(util.time) return ok and t or os.clock() end
 
 local function redraw_menu()
@@ -638,6 +671,12 @@ end
 
 -- the keys of a control, from the first key to the end key
 local function cells(c)
+  if c.fn == "notes" then
+    -- row by row from the top, left to right
+    local t = {}
+    for y = c.y2, c.y do for x = c.x, c.x2 do t[#t + 1] = { x, y } end end
+    return t
+  end
   if not c.x2 then return { { c.x, c.y } } end
   local t = {}
   local dx = c.x2 > c.x and 1 or c.x2 < c.x and -1 or 0
@@ -651,13 +690,200 @@ local function cells(c)
   return t
 end
 
--- the control on a key, and where the key is on it (0 is the first key)
-local function control_at(n, x, y)
+-- the control on a key, and where the key is on it (0 is the first key).
+-- no_notes: a key of the notes counts as free
+local function control_at(n, x, y, no_notes)
   for _, c in ipairs(list(n)) do
-    for i, k in ipairs(cells(c)) do
-      if k[1] == x and k[2] == y then return c, i - 1 end
+    if c.fn == "notes" then
+      if not no_notes and x >= c.x and x <= c.x2 and y >= c.y2 and y <= c.y then
+        return c, (y - c.y2) * (c.x2 - c.x + 1) + x - c.x
+      end
+    else
+      for i, k in ipairs(cells(c)) do
+        if k[1] == x and k[2] == y then return c, i - 1 end
+      end
     end
   end
+end
+
+local function notes_of(n)
+  for _, c in ipairs(list(n)) do if c.fn == "notes" then return c end end
+end
+
+---------------------------------------------------------------- notes
+
+-- the notes and nb voices: in one table, as Lua allows 200 locals
+local NB = {}
+
+function NB.midi_port(c)
+  local m = rawget(_G, "midi")
+  return m and m.vports and (c.port or 0) > 0 and m.vports[c.port]
+end
+
+-- nb voices: nb mods put their players in the global note_players. kollektiv
+-- plays them as nb does: a player that nobody uses yet is made active, and
+-- the count of users is shared with nb (nb_player_refcounts)
+NB.base = {}
+NB.base.__index = NB.base
+function NB.base:add_params() end
+function NB.base:note_on() end
+function NB.base:note_off() end
+function NB.base:active()
+  self.is_active = true
+  if self.delayed_active and clock and clock.run then
+    clock.run(function()
+      clock.sleep(1)
+      if self.is_active then self:delayed_active() end
+    end)
+  end
+end
+function NB.base:inactive() self.is_active = false end
+
+-- the nb voices that are installed, by name. the MIDI players that the nb
+-- library makes are left out: kollektiv sends MIDI itself
+function NB.names()
+  local t = {}
+  local np = rawget(_G, "note_players")
+  if type(np) ~= "table" then return t end
+  for name in pairs(np) do
+    if type(name) == "string" and not name:find("^midi: ") then t[#t + 1] = name end
+  end
+  table.sort(t)
+  return t
+end
+
+function NB.player(name)
+  local np = rawget(_G, "note_players")
+  local pl = type(np) == "table" and np[name]
+  if type(pl) ~= "table" then return nil end
+  if getmetatable(pl) == nil then setmetatable(pl, NB.base) end
+  pl.name = name
+  return pl
+end
+
+function NB.call(pl, fn, ...)
+  local f = pl and pl[fn]
+  if type(f) ~= "function" then return end
+  local ok, err = pcall(f, pl, ...)
+  if not ok then print("kollektiv: nb " .. fn .. ": " .. tostring(err)) end
+end
+
+-- ctl.using[notes] = the name of the nb voice the notes use now
+function NB.count(name, d)
+  local rc = rawget(_G, "nb_player_refcounts")
+  if type(rc) ~= "table" then
+    rc = {}
+    rawset(_G, "nb_player_refcounts", rc)
+  end
+  -- nb starts its count again when a script starts it: a count that is gone
+  -- is not counted down, so a voice the script uses stays active
+  if d < 0 and not rc[name] then return end
+  local nb_player_refcounts = rc
+  local n = (nb_player_refcounts[name] or 0) + d
+  if d > 0 and n == 1 then NB.call(NB.player(name), "active") end
+  if n <= 0 then
+    nb_player_refcounts[name] = nil
+    if d < 0 then NB.call(NB.player(name), "inactive") end
+  else
+    nb_player_refcounts[name] = n
+  end
+end
+
+function NB.voice_name(c) return type(c.voice) == "string" and c.voice:match("^nb:(.+)$") end
+
+-- v: what a key plays, {note, ch, port} or {note, nb}
+-- v: what a key plays, {note, nb, port, ch}. the nb voice and the MIDI port
+-- both play it, when both are on
+function NB.send_note(v, on, vel)
+  if v.nb then
+    local pl = NB.player(v.nb)
+    if on then NB.call(pl, "note_on", v.note, vel / 127) else NB.call(pl, "note_off", v.note) end
+  end
+  local vp = NB.midi_port(v)
+  if not vp then return end
+  local f = on and vp.note_on or vp.note_off
+  if not f then return end
+  local ok, err = pcall(f, vp, v.note, on and vel or 0, v.ch)
+  if not ok then print("kollektiv: notes: " .. tostring(err)) end
+end
+
+-- every note the notes play now is ended
+local function notes_off(c)
+  local s = ctl.sounding[c]
+  if not s then return end
+  ctl.sounding[c] = nil
+  for _, v in pairs(s) do NB.send_note(v, false) end
+end
+
+local function all_notes_off()
+  for c in pairs(ctl.sounding) do notes_off(c) end
+end
+
+-- how many steps of the scale one row up is
+function NB.row_degrees(c, len)
+  local rs = c.rowstep
+  if rs == 1 then return c.x2 - c.x + 1 end
+  local sc = SCALES[c.scale][2]
+  local best, bd = len, math.huge
+  for d = 1, len do
+    local semis = d < len and sc[d + 1] or 12
+    local dist = math.abs(semis - SCALES.row_semis[rs])
+    if dist <= bd then best, bd = d, dist end
+    if semis > SCALES.row_semis[rs] then break end
+  end
+  return best
+end
+
+-- the note of a key, or nil when it is out of MIDI's range, and whether it
+-- is a root
+function NB.note_at(c, x, y)
+  local sc = SCALES[c.scale][2]
+  local len = #sc
+  local d = (x - c.x) + (c.y - y) * NB.row_degrees(c, len)
+  local note = 12 * (c.oct + 2) + c.root + 12 * (d // len) + sc[d % len + 1]
+  if note < 0 or note > 127 then return nil, d % len == 0 end
+  return note, d % len == 0
+end
+
+
+function NB.new_notes(x, y, x2, y2)
+  return { fn = "notes", x = x, y = y, x2 = x2, y2 = y2, scale = SCALES.dorian, root = 0, oct = 3, rowstep = 3,
+    high = 110, low = 60, spread = 0, port = 1, ch = 1 }
+end
+
+-- a key of the notes is pressed (z 1) or let go (z 0)
+function NB.play_note(c, i, z)
+  local k = cells(c)[i + 1]
+  if not k then return end
+  ctl.sounding[c] = ctl.sounding[c] or {}
+  local s = ctl.sounding[c]
+  if z == 1 then
+    local note = NB.note_at(c, k[1], k[2])
+    if not note or s[i] then return end
+    local vel = util.round(c.high - math.random() * c.spread / 100 * (c.high - c.low))
+    vel = util.clamp(vel, 1, 127)
+    s[i] = { port = c.port, note = note, ch = c.ch, nb = NB.voice_name(c) }
+    NB.send_note(s[i], true, vel)
+  elseif s[i] then
+    local v = s[i]
+    s[i] = nil
+    NB.send_note(v, false)
+  end
+end
+
+function NB.notes_level(c, i, L, mapping)
+  local k = cells(c)[i + 1]
+  local note, root = NB.note_at(c, k[1], k[2])
+  local s = not mapping and ctl.sounding[c]
+  if s and s[i] then return L.high end
+  if not note then return 0 end
+  -- the note that plays lights up wherever else it is on the notes
+  if s then
+    for _, v in pairs(s) do if v.note == note then return L.same end end
+  end
+  local mono = L.idle == 0 and L.mid == 15
+  if root then return mono and 15 or L.mid end
+  return mono and 0 or L.low
 end
 
 -- the controls other than keep that have a key in ks, and how many there are
@@ -678,7 +904,10 @@ end
 local function remove_controls(n, set)
   local l = list(n)
   for i = #l, 1, -1 do
-    if set[l[i]] then table.remove(l, i) end
+    if set[l[i]] then
+      notes_off(l[i])
+      table.remove(l, i)
+    end
   end
   for k, c in pairs(ctl.sel) do if set[c] then ctl.sel[k] = nil end end
   if ctl.waiting and set[ctl.waiting.c] then ctl.waiting.c = nil end
@@ -690,7 +919,11 @@ local function script_file()
   return "controls/" .. (name:gsub("[^%w_%-]", "_")) .. ".lua"
 end
 
+-- the notes in PARAMS, further down
+local np = { on = false, voices = {}, added = {} }
+local sync_notes, add_notes_params, save_voices
 local function save_controls()
+  np.dirty = nil
   local file = script_file()
   if not file then return end
   local t = {}
@@ -700,14 +933,39 @@ local function save_controls()
       t[id][n] = {}
       for _, c in ipairs(l) do
         table.insert(t[id][n], { x = c.x, y = c.y, x2 = c.x2, y2 = c.y2, id = c.id, index = c.index,
-          fn = c.fn, value = c.value, lo = c.lo, hi = c.hi, size = c.size })
+          fn = c.fn, value = c.value, lo = c.lo, hi = c.hi, size = c.size,
+          scale = c.scale, root = c.root, oct = c.oct, rowstep = c.rowstep, high = c.high, low = c.low,
+          spread = c.spread, port = c.port, ch = c.ch, voice = c.voice, out = c.fn == "notes" and 2 or nil })
       end
     end
   end
   save_table(file, t)
+  if sync_notes then sync_notes() end
+end
+
+function NB.read_notes(s)
+  local x, y, x2, y2 = whole(s.x, 1, 16), whole(s.y, 1, 16), whole(s.x2, 1, 16), whole(s.y2, 1, 16)
+  if not (x and y and x2 and y2) or x2 < x or y2 > y then return end
+  local c = NB.new_notes(x, y, x2, y2)
+  c.scale = whole(s.scale, 1, #SCALES) or c.scale
+  c.root = whole(s.root, 0, 11) or c.root
+  c.oct = whole(s.oct, -2, 8) or c.oct
+  c.rowstep = whole(s.rowstep, 1, #ROW_STEPS) or c.rowstep
+  c.high = whole(s.high, 1, 127) or c.high
+  c.low = whole(s.low, 1, c.high) or math.min(c.low, c.high)
+  c.spread = whole(s.spread, 0, 100) or c.spread
+  c.port = whole(s.port, 0, 16) or c.port
+  c.ch = whole(s.ch, 1, 16) or c.ch
+  if type(s.voice) == "string" and s.voice:find("^nb:.") then
+    c.voice = s.voice
+    -- before 0.8.1 a voice was played instead of the port
+    if s.out ~= 2 then c.port = 0 end
+  end
+  return c
 end
 
 local function read_control(s)
+  if type(s) == "table" and s.fn == "notes" then return NB.read_notes(s) end
   if type(s) ~= "table" or type(s.id) ~= "string" or not FN_NAMES[s.fn] then return end
   local x, y = whole(s.x, 1, 16), whole(s.y, 1, 16)
   if not (x and y) then return end
@@ -726,6 +984,8 @@ local function read_control(s)
 end
 
 local function load_controls()
+  all_notes_off()
+  ctl.want_notes = nil
   ctl.maps, ctl.sel, ctl.sel_key, ctl.waiting, ctl.want_end = {}, {}, nil, nil, nil
   ctl.pressed, ctl.prev, ctl.held, ctl.rep, ctl.last = {}, {}, {}, {}, {}
   local file = script_file()
@@ -778,6 +1038,7 @@ local function step_once(c, p, d)
 end
 
 local function play(c, i, z)
+  if c.fn == "notes" then return NB.play_note(c, i, z) end
   local p = param_of(c)
   if not allowed(p, c.fn) then return end
   -- which key of the control is down (1 is the first)
@@ -834,15 +1095,16 @@ end
 -- 16 levels can be used
 local function levels(n)
   local mode = led_cfg(n).mode
-  if mode == 2 then return { low = 0, mid = 15, high = 15, idle = 0, rest = 15, dark = 0 } end
+  if mode == 2 then return { low = 0, mid = 15, high = 15, idle = 0, rest = 15, dark = 0, same = 15 } end
   if mode == 1 then
     return { low = STEP_LEVELS.low, mid = STEP_LEVELS.mid, high = STEP_LEVELS.high, idle = STEP_LEVELS.mid,
-      rest = STEP_LEVELS.mid, dark = STEP_LEVELS.low }
+      rest = STEP_LEVELS.mid, dark = STEP_LEVELS.low, same = STEP_LEVELS.high }
   end
-  return { low = 4, mid = 9, high = 15, idle = 9, rest = 8, dark = 2, smooth = true }
+  return { low = 4, mid = 9, high = 15, idle = 9, rest = 8, dark = 2, same = 12, smooth = true }
 end
 
 local function play_level(c, i, L)
+  if c.fn == "notes" then return NB.notes_level(c, i, L) end
   local p = param_of(c)
   if not allowed(p, c.fn) then return L.low end
   local fn = c.fn
@@ -903,7 +1165,9 @@ local function draw_controls(part)
   for _, c in ipairs(list(n)) do
     for i, k in ipairs(cells(c)) do
       used[k[1] + (k[2] - 1) * 16] = true
-      if mapping then
+      if c.fn == "notes" then
+        put(k[1], k[2], NB.notes_level(c, i - 1, L, mapping))
+      elseif mapping then
         local look = MAP_LOOK[c.fn]
         put(k[1], k[2], blink(look[2], t) and (mono and 15 or L[look[1]]) or 0)
       else
@@ -914,6 +1178,14 @@ local function draw_controls(part)
   local w = mapping and ctl.waiting and ctl.waiting.n == n and ctl.waiting
   if w then
     for _, k in ipairs(cells(w)) do put(k[1], k[2], blink("fast", t) and L.high or 0) end
+  end
+  local wn = mapping and ctl.want_notes and ctl.want_notes.n == n and ctl.want_notes
+  if wn then
+    -- the top right key can be any key above and to the right of the root
+    for x = wn.x, part.win_w do
+      for y = 1, wn.y do put(x, y, L.mid) end
+    end
+    put(wn.x, wn.y, blink("fast", t) and L.high or 0)
   end
   if want then
     -- the end key can be any free key in the row or the column of the first key
@@ -958,6 +1230,25 @@ local function make_fader(n, c, x2, y2, kind)
   save_controls()
 end
 
+-- the notes of a part are made, or moved with their settings. mappings under
+-- them are replaced
+local function make_notes(n, x, y, x2, y2)
+  local c = notes_of(n)
+  if c then
+    notes_off(c)
+    c.x, c.y, c.x2, c.y2 = x, y, x2, y2
+  else
+    c = NB.new_notes(x, y, x2, y2)
+    local l = list(n)
+    l[#l + 1] = c
+  end
+  remove_controls(n, (covered(n, cells(c), c)))
+  ctl.want_notes, ctl.waiting, ctl.last[n] = nil, nil, c
+  save_controls()
+  draw_part(n)
+  redraw_menu()
+end
+
 -- every mapping of a grid, for this script and layout
 local function clear_all(n)
   local l = list(n)
@@ -980,6 +1271,252 @@ local function clear_control(n, c)
   if ctl.prev[c] then play(c, 0, 0) end
   save_controls()
   draw_part(n)
+end
+
+---------------------------------------------------------------- notes in PARAMS
+
+-- the settings of the notes of each part are params of the running script, in
+-- the group "kollektiv notes". params can't be taken away, so the rows of a
+-- part without notes are hidden. PSETs don't save them: kollektiv saves them
+-- with the mappings. np.voices: what the voice param offers, np.added: the
+-- params of nb voices that kollektiv added itself
+do
+local NOTES_ROWS = { "voice", "midi", "ch", "scale", "root", "oct", "rowstep", "high", "low", "spread" }
+
+local function pid(n, name) return "kollektiv_p" .. n .. "_" .. name end
+
+local function ps() return rawget(_G, "params") end
+
+local function has_param(id)
+  local p = ps()
+  return p and p.lookup and p.lookup[id] ~= nil
+end
+
+-- the index in the voice list: MIDI ports first, then nb voices
+local function voice_index(c)
+  for i, x in ipairs(np.voices) do if x.key == c.voice then return i end end
+  return 1
+end
+
+local function voices_file()
+  local f = script_file()
+  return f and f:gsub("%.lua$", ".voices.lua")
+end
+
+function save_voices()
+  local f, p = voices_file(), ps()
+  if not (f and p and next(np.added)) then return end
+  local t = {}
+  for id in pairs(np.added) do
+    local q = p.lookup[id] and p:lookup_param(id)
+    if q and q.t ~= 0 and q.t ~= 6 and q.t ~= 7 then
+      local ok, v = pcall(q.get, q)
+      if ok and (type(v) == "number" or type(v) == "string") then t[id] = v end
+    end
+  end
+  save_table(f, t)
+end
+
+local function load_voices()
+  local f, p = voices_file(), ps()
+  local t = f and load_table(f)
+  if type(t) ~= "table" or not p then return end
+  for id, v in pairs(t) do
+    if np.added[id] and p.lookup[id] then
+      local ok, err = pcall(p.set, p, id, v)
+      if not ok then print("kollektiv: voice setting " .. id .. ": " .. tostring(err)) end
+    end
+  end
+end
+
+local function rebuild_params_menu()
+  if _menu and _menu.rebuild_params then pcall(_menu.rebuild_params) end
+end
+
+-- the nb voices the notes of this layout use are counted, and the rows of
+-- PARAMS show the notes as they are
+function sync_notes()
+  local p = ps()
+  -- which voice each notes uses now
+  ctl.using = ctl.using or {}
+  local want = {}
+  for n = 1, PORTS do
+    local pc = cfg and parts[n] and part_cfg(n)
+    local c = pc and pc.controls and notes_of(n) or nil
+    local name = c and NB.voice_name(c)
+    if name then want[c] = name end
+  end
+  for c, name in pairs(ctl.using) do
+    if want[c] ~= name then
+      ctl.using[c] = nil
+      NB.count(name, -1)
+    end
+  end
+  for c, name in pairs(want) do
+    if ctl.using[c] ~= name then
+      ctl.using[c] = name
+      NB.count(name, 1)
+    end
+  end
+  if not (np.on and p and p.lookup) then return end
+  ctl.syncing = true
+  local any = false
+  for n = 1, PORTS do
+    local pc = parts[n] and part_cfg(n)
+    local c = pc and pc.controls and notes_of(n) or nil
+    any = any or c ~= nil
+    local show = c ~= nil
+    if has_param(pid(n, "sep")) then
+      if show then p:show(pid(n, "sep")) else p:hide(pid(n, "sep")) end
+      for _, r in ipairs(NOTES_ROWS) do
+        local id = pid(n, r)
+        local vis = show and not (r == "ch" and (c.port or 0) == 0)
+        if vis then p:show(id) else p:hide(id) end
+      end
+      if c then
+        local vals = { voice = voice_index(c), midi = (c.port or 0) + 1, ch = c.ch, scale = c.scale, root = c.root + 1, oct = c.oct,
+          rowstep = c.rowstep, high = c.high, low = c.low, spread = c.spread }
+        for _, r in ipairs(NOTES_ROWS) do
+          local ok, err = pcall(p.set, p, pid(n, r), vals[r], true)
+          if not ok then print("kollektiv: " .. r .. ": " .. tostring(err)) end
+        end
+      end
+    end
+  end
+  if any then p:show("kollektiv_notes") else p:hide("kollektiv_notes") end
+  ctl.syncing = nil
+  -- the PARAMS menu is only rebuilt when rows are shown or hidden
+  local shown = {}
+  for n = 1, PORTS do
+    shown[#shown + 1] = has_param(pid(n, "ch")) and tostring(p:visible(pid(n, "ch"))) .. tostring(p:visible(pid(n, "voice"))) or ""
+  end
+  shown = table.concat(shown, ",")
+  if shown ~= np.shown then
+    np.shown = shown
+    rebuild_params_menu()
+  end
+end
+
+-- a row of PARAMS is changed: by hand, by a mapping or by MIDI
+local function notes_param(n, r, v)
+  if ctl.syncing then return end
+  local c = notes_of(n)
+  if not c then return end
+  notes_off(c)
+  if r == "voice" then
+    local x = np.voices[v]
+    if not x then return end
+    c.voice = x.key
+  elseif r == "midi" then c.port = v - 1
+  elseif r == "root" then c.root = v - 1
+  else
+    c[r] = v
+    -- low is never above high
+    if r == "high" and c.low > v then c.low = v end
+    if r == "low" and c.high < v then c.high = v end
+  end
+  if r == "voice" or r == "midi" or r == "high" or r == "low" then sync_notes() end
+  -- a step pair or MIDI can change a setting many times a second: it is
+  -- saved once it has been still for a second
+  np.dirty = (np.dirty or 0) + 1
+  local mark = np.dirty
+  if clock and clock.run and pcall(clock.run, function()
+    clock.sleep(1)
+    if np.dirty == mark then save_controls() end
+  end) then
+  else
+    save_controls()
+  end
+  draw_part(n)
+end
+
+-- the params of nb voices that nobody has added yet. nb marks its params
+-- with nb_sentinel_param, so they are only added once
+local function add_voice_params()
+  local p = ps()
+  if has_param("nb_sentinel_param") then return end
+  local names = NB.names()
+  if #names == 0 then return end
+  local before = #p.params
+  for _, name in ipairs(names) do NB.call(NB.player(name), "add_params") end
+  for i = before + 1, #p.params do
+    local q = p.params[i]
+    if q.id then
+      np.added[q.id] = true
+      p:set_save(i, false)
+    end
+  end
+  p:add_binary("nb_sentinel_param", "nb_sentinel_param")
+  p:hide("nb_sentinel_param")
+  load_voices()
+end
+
+function add_notes_params()
+  local p = ps()
+  if not (p and p.add_group and p.lookup) then return end
+  -- the same params again (a script that is started twice without clearing)
+  if has_param("kollektiv_notes") then
+    np.on = true
+    sync_notes()
+    return
+  end
+  np.on, np.added = false, {}
+  -- a group of the script that was left open would take these in
+  if (p.group or 0) > 0 then
+    klog("a group of the script was left open:", p.group)
+    p.group = 0
+  end
+  np.voices = { {} }
+  local names, ports = { "off" }, { "off" }
+  local m = rawget(_G, "midi")
+  for i = 1, 16 do
+    local nm = m and m.vports and m.vports[i] and m.vports[i].name or "none"
+    ports[i + 1] = i .. ": " .. tostring(nm)
+  end
+  for _, name in ipairs(NB.names()) do
+    np.voices[#np.voices + 1] = { key = "nb:" .. name }
+    names[#names + 1] = name
+  end
+  -- a voice that is saved but not installed now is kept
+  for n = 1, PORTS do
+    for _, grids in pairs(ctl.maps) do
+      for _, c in ipairs(grids[n] or {}) do
+        local name = c.fn == "notes" and NB.voice_name(c)
+        if name and not tabutil.contains(names, name) and not tabutil.contains(names, name .. " (missing)") then
+          np.voices[#np.voices + 1] = { key = c.voice }
+          names[#names + 1] = name .. " (missing)"
+        end
+      end
+    end
+  end
+  local scales = {}
+  for i, sc in ipairs(SCALES) do scales[i] = sc[1] end
+  p:add_group("kollektiv_notes", "kollektiv notes", PORTS * (#NOTES_ROWS + 1))
+  for n = 1, PORTS do
+    p:add_separator(pid(n, "sep"), "grid " .. n .. " notes")
+    p:add_option(pid(n, "voice"), "voice", names, 1)
+    p:add_option(pid(n, "midi"), "midi out", ports, 2)
+    p:add_number(pid(n, "ch"), "channel", 1, 16, 1)
+    p:add_option(pid(n, "scale"), "scale", scales, SCALES.dorian)
+    p:add_option(pid(n, "root"), "root", NOTE_NAMES, 1)
+    p:add_number(pid(n, "oct"), "octave", -2, 8, 3)
+    p:add_option(pid(n, "rowstep"), "row step", ROW_STEPS, 3)
+    p:add_number(pid(n, "high"), "high", 1, 127, 110)
+    p:add_number(pid(n, "low"), "low", 1, 127, 60)
+    p:add_number(pid(n, "spread"), "spread", 0, 100, 0, function(q) return q:get() .. " %" end)
+    p:set_save(pid(n, "sep"), false)
+    for _, r in ipairs(NOTES_ROWS) do
+      local id = pid(n, r)
+      p:set_save(id, false)
+      p:set_action(id, function(v) notes_param(n, r, v) end)
+    end
+  end
+  p:set_save("kollektiv_notes", false)
+  np.on = true
+  add_voice_params()
+  sync_notes()
+end
+
 end
 
 -- the kind of control that waits: nil (one key), "step" or "fader"
@@ -1090,6 +1627,18 @@ local function ctl_key(part, x, y, z)
     return
   end
   if ctl.mapping[n] then
+    -- the notes wait for their top right key: above and to the right of the root
+    local wn = ctl.want_notes
+    if wn and wn.n == n then
+      if x >= wn.x and y <= wn.y then
+        local _, keys = covered(n, cells(NB.new_notes(wn.x, wn.y, x, y)), notes_of(n))
+        if keys > 0 then wn.confirm = { x2 = x, y2 = y, keys = keys }
+        else make_notes(n, wn.x, wn.y, x, y) end
+      end
+      draw_controls(part)
+      redraw_menu()
+      return
+    end
     local w = ctl.waiting
     w = w and w.n == n and w or nil
     if w and w.x == x and w.y == y then return end
@@ -1103,7 +1652,8 @@ local function ctl_key(part, x, y, z)
       redraw_menu()
       return
     end
-    local c = control_at(n, x, y)
+    -- a key of the notes can be the root of new notes, or a key of its own
+    local c = control_at(n, x, y, true)
     ctl.sel[n], ctl.sel_key = c, nil
     ctl.waiting = { n = n, c = c, x = c and c.x or x, y = c and c.y or y, x2 = c and c.x2, y2 = c and c.y2 }
     if editing(n) then
@@ -1145,6 +1695,7 @@ local function set_mapping(n, on)
   ctl.mapping[n] = on or nil
   if ctl.waiting and ctl.waiting.n == n then ctl.waiting = nil end
   if ctl.want_end and ctl.want_end.n == n then ctl.want_end = nil end
+  if ctl.want_notes and ctl.want_notes.n == n then ctl.want_notes = nil end
   if on then ctl.last[n] = nil end
   draw_part(n)
 end
@@ -1345,13 +1896,16 @@ local function make_parts(pictures)
   for _, p in ipairs(parts) do
     if not p.controls then announce("add", p) end
   end
+  sync_notes()
 end
 
 local function drop_parts()
   release_keys()
+  all_notes_off()
   local old = parts
   for _, p in ipairs(old) do remove_device(p.id) end
   parts = {}
+  sync_notes()
 end
 
 local function dark()
@@ -1816,13 +2370,27 @@ mod.hook.register("script_post_init", "kollektiv controls", function()
   draw_all()
 end)
 
+-- the notes of the script in PARAMS. the name sorts last, so the script and
+-- other mods (sidvagn) have added the params of nb voices by now
+mod.hook.register("script_post_init", "~kollektiv notes", function()
+  if not cfg then return end
+  local ok, err = pcall(add_notes_params)
+  if not ok then print("kollektiv: notes params: " .. tostring(err)) end
+end)
+
 -- norns stops every clock of the script that ends, this one too
 mod.hook.register("script_post_cleanup", "kollektiv controls", function()
-  ctl.ticker, ctl.waiting, ctl.want_end, ctl.rep = nil, nil, nil, {}
+  pcall(save_voices)
+  if np.dirty then pcall(save_controls) end
+  pcall(all_notes_off)
+  for c, name in pairs(ctl.using or {}) do pcall(NB.count, name, -1) end
+  ctl.using, np.on, np.added = {}, false, {}
+  ctl.ticker, ctl.waiting, ctl.want_end, ctl.want_notes, ctl.rep = nil, nil, nil, nil, {}
   for k, h in pairs(ctl.held) do
     ctl.held[k] = nil
     pcall(play, h[1], h[2], 0)
   end
+  pcall(all_notes_off)
 end)
 
 ---------------------------------------------------------------- menu
@@ -1983,6 +2551,19 @@ local function key_text(x, y) return x .. "," .. y end
 -- guided mapping: each step says what to do next
 function mapping_rows(n, page)
   page.mark = true
+  local wn = ctl.want_notes
+  if wn and wn.n == n then
+    if page.view ~= "notes" then page.pos, page.view = 1, "notes" end
+    page.title = "MAP notes " .. key_text(wn.x, wn.y)
+    page.footer = "K2 back"
+    if wn.confirm then
+      local keys = wn.confirm.keys
+      return { { label = "replaces " .. keys .. (keys == 1 and " mapping" or " mappings"),
+        value = function() return "K3" end,
+        press = function() make_notes(n, wn.x, wn.y, wn.confirm.x2, wn.confirm.y2) end } }
+    end
+    return { { label = "press top-right key" }, { label = "lower left is root" } }
+  end
   local w = ctl.waiting
   w = w and w.n == n and w or nil
   if not w then
@@ -1991,9 +2572,13 @@ function mapping_rows(n, page)
     local rows = {}
     local last = ctl.last[n]
     if last and tabutil.contains(list(n), last) then
-      local p = param_of(last)
-      rows[#rows + 1] = { label = "mapped: " .. (p and tostring(p.name or last.id) or last.id):sub(1, 12),
-        value = function() return FN_NAMES[last.fn] end }
+      if last.fn == "notes" then
+        rows[#rows + 1] = { label = "mapped: notes", value = function() return #cells(last) .. " keys" end }
+      else
+        local p = param_of(last)
+        rows[#rows + 1] = { label = "mapped: " .. (p and tostring(p.name or last.id) or last.id):sub(1, 12),
+          value = function() return FN_NAMES[last.fn] end }
+      end
     end
     rows[#rows + 1] = { label = "press a key" }
     rows[#rows + 1] = { label = "next to it: step pair" }
@@ -2021,6 +2606,15 @@ function mapping_rows(n, page)
     local _, keys = covered(n, cells(w))
     if keys > 0 then rows[#rows + 1] = { label = "replaces " .. keys .. (keys == 1 and " mapping" or " mappings") } end
   end
+  -- one key can be the root of the notes. there is one notes for each part
+  if not kind and not page.group then
+    rows[#rows + 1] = { label = "notes", value = function() return notes_of(n) and "move K3" or "K3" end,
+      press = function()
+        ctl.want_notes = { n = n, x = w.x, y = w.y }
+        ctl.waiting = nil
+        draw_part(n)
+      end }
+  end
   local entries = param_entries(page.group)
   if #entries == 0 then rows[#rows + 1] = { label = "no params" } end
   for _, e in ipairs(entries) do
@@ -2046,6 +2640,26 @@ function mapping_rows(n, page)
         end }
     end
   end
+  return rows
+end
+
+-- the settings of the notes are in PARAMS
+local function notes_rows(n, c, page)
+  page.title = "GRID " .. n .. "  notes " .. key_text(c.x, c.y) .. " " .. key_text(c.x2, c.y2)
+  local rows = {
+    { label = "settings", value = function() return np.on and "PARAMS" or "load a script" end },
+    { label = "", value = function() return np.on and "> kollektiv notes" or "" end },
+  }
+  -- K3, then K3 again. E2 to another row stops it
+  rows[#rows + 1] = { label = "clear", value = function() return page.clear and "K3 again to clear" or "K3" end,
+    press = function()
+      if not page.clear then
+        page.clear = true
+        return
+      end
+      page.clear = nil
+      clear_control(n, c)
+    end }
   return rows
 end
 
@@ -2096,6 +2710,7 @@ local function control_rows(n, page)
       end }
     return rows
   end
+  if c.fn == "notes" then return notes_rows(n, c, page) end
   page.title = "GRID " .. n .. "  mapping " .. c.x .. "," .. c.y
   -- a function that was picked but not given goes with the key it was for
   if page.pick_for ~= c then page.pick, page.pick_for = nil, c end
@@ -2186,6 +2801,11 @@ local function open_controls(n)
   page.back = function()
     -- while mapping: out of a group, then the key that waits is let go
     if ctl.mapping[n] then
+      if ctl.want_notes and ctl.want_notes.n == n then
+        ctl.want_notes = nil
+        draw_part(n)
+        return true
+      end
       if page.group then
         page.group, page.pos = nil, page.back_to or 1
         return true
@@ -2207,6 +2827,7 @@ local function open_controls(n)
   -- a fader that waits for its end key is not made
   page.on_close = function()
     if ctl.want_end and ctl.want_end.n == n then ctl.want_end = nil end
+    if ctl.want_notes and ctl.want_notes.n == n then ctl.want_notes = nil end
     draw_part(n)
   end
 end
@@ -2508,4 +3129,5 @@ mod.menu.register(NAME, menu)
 return { menu = menu, main = main, leds = grid_leds, parts = function() return parts end,
   config = function() return cfg end, presets = function() return presets end,
   ctl = ctl, draw = draw_all, set_now = function(f) now = f end,
-  pending = function() return pending end, save_controls = function() save_controls() end }
+  pending = function() return pending end, save_controls = function() save_controls() end,
+  read_control = function(s) return read_control(s) end }

@@ -8,7 +8,7 @@ local TMP = os.tmpname(); os.remove(TMP); os.execute("mkdir -p "..TMP)
 _path = { code = TMP.."/code/", data = TMP.."/" }
 paths = { code = _path.code, enabled_mods = TMP.."/mods" }
 local realprint, log = print, {}
-print = function(...) local t = table.pack(...) for i=1,t.n do t[i]=tostring(t[i]) end log[#log+1]=table.concat(t," ") end
+print = function(...) local t = table.pack(...) for i=1,t.n do t[i]=tostring(t[i]) end log[#log+1]=table.concat(t," ") if os.getenv("SHOWLOG") and (log[#log]:find("kollektiv:") or log[#log]:find("fail")) then realprint(log[#log]) end end
 
 local pass, fail = 0, 0
 local function check(name, ok, extra)
@@ -440,6 +440,7 @@ do
   local first_reset = params.params[#params.params]
   params:add { id = "reset", type = "binary", behavior = "trigger", action = function() resets.b = resets.b + 1 end }
   norns.state.name = "test/test script"; hooks.script_post_init()
+  check("notes group in PARAMS", params.lookup["kollektiv_notes"] and params.lookup["kollektiv_p2_scale"], tostring(params.lookup["kollektiv_notes"]))
   local T = 0; M.set_now(function() return T end)
   local ON_FAST, OFF_FAST, ON_SLOW, OFF_SLOW = 0.1, 0.3, 0.1, 0.7
   local function blink(t) T = t; M.draw() end
@@ -643,6 +644,147 @@ do
   norns.state.name="other"; hooks.script_post_init(); check("other script: none", #list()==0)
   norns.state.name="test/test script"; hooks.script_post_init()
   key(5,4,9,1); hooks.script_post_cleanup(); check("a held key is let go at cleanup", params:get("gate")==0); key(5,4,9,0)
+  -- notes: a fake MIDI device keeps every note on and off
+  do
+    local sent = {}
+    local vp1 = midi.vports[1]
+    midi.vports[1] = { name = "fake synth",
+      note_on = function(_, n, v, ch) sent[#sent+1] = "on "..n.." "..v.." "..ch end,
+      note_off = function(_, n, v, ch) sent[#sent+1] = "off "..n.." "..ch end }
+    local function lastn() return sent[#sent] end
+    local function notes() for _,c in ipairs(list()) do if c.fn=="notes" then return c end end end
+    local function has(label) local t=menu.pages[#menu.pages] for _,r in ipairs(t.rows()) do if r.label==label then return true end end end
+    local count = #list()
+    hooks.script_post_init()
+    check("no notes: hidden in PARAMS", not params:visible("kollektiv_notes"))
+    mapping(true); controls_page(); k(1,5)
+    check("notes in the list", has("notes") and menu.pages[#menu.pages].rows()[1].label=="notes", page())
+    go("notes"); press(); check("asks for the corner", page():find("^MAP notes 1,5 press top%-right key") and page():find("K2 back$"), page())
+    blink(ON_FAST); check("the root blinks, the corners glow", at(A,1,13)==15 and at(A,4,12)==9 and at(A,16,9)==9)
+    k(3,6); check("below the root: nothing", not notes() and M.ctl.want_notes)
+    menu.key(2,1); check("K2 cancels", not M.ctl.want_notes and page():find("^MAPPING GRID 2"), page())
+    k(1,5); go("notes"); press(); k(4,4)
+    local c = notes()
+    check("notes made", c and c.x==1 and c.y==5 and c.x2==4 and c.y2==4 and #list()==count+1, c and c.x2)
+    check("mapped: notes", page():find("mapped: notes 8 keys"), page())
+    check("defaults", c.scale==4 and c.root==0 and c.oct==3 and c.rowstep==3 and c.high==110 and c.low==60 and c.spread==0)
+    blink(OFF_FAST); check("map mode: roots mid, the rest low, steady", at(A,1,13)==9 and at(A,2,13)==4 and at(A,1,12)==4)
+    mapping(false)
+    blink(0); check("play: roots mid, others low", at(A,1,13)==9 and at(A,2,13)==4)
+    key(5,1,13,1); check("root: C3 is 60", lastn()=="on 60 110 1", lastn())
+    M.draw(); check("pressed: full", at(A,1,13)==15)
+    key(5,4,13,1); M.draw(); check("the same note lights where else it is", at(A,4,13)==15 and at(A,1,12)==12 and at(A,2,12)==4, at(A,1,12))
+    turn("grid 2 leds",1); M.draw(); check("4-step: same note full", at(A,1,12)==15); turn("grid 2 leds",-1); key(5,4,13,0)
+    M.draw(); check("let go: not lit", at(A,1,12)==4)
+    key(5,1,13,0); check("note off", lastn()=="off 60 1", lastn())
+    local function play(x,y) key(5,x,y+8,1); local on=lastn(); key(5,x,y+8,0); return on end
+    check("dorian steps", play(2,5)=="on 62 110 1" and play(3,5)=="on 63 110 1" and play(4,5)=="on 65 110 1")
+    check("a row up is a 4th", play(1,4)=="on 65 110 1" and play(4,4)=="on 70 110 1", play(4,4))
+    -- the settings: in PARAMS
+    controls_page(); if M.ctl.sel[2] then menu.key(2,1) end; k(2,4)
+    check("notes page", page()=="GRID 2  notes 1,5 4,4 settings PARAMS  > kollektiv notes clear K3", page()); home()
+    local IDS = { scale="scale", root="root", octave="oct", ["row step"]="rowstep", channel="ch", high="high", low="low", spread="spread", ["midi out"]="midi" }
+    local function pv(label) return params:get("kollektiv_p2_"..IDS[label]) end
+    local function set(label, d) params:delta("kollektiv_p2_"..IDS[label], d) end
+    check("in PARAMS, shown", params:visible("kollektiv_notes") and params:visible("kollektiv_p2_scale") and not params:visible("kollektiv_p1_scale"))
+    check("shows the settings", pv("scale")==4 and pv("root")==1 and pv("octave")==3 and pv("row step")==3 and pv("high")==110)
+    check("not in PSETs", not params:lookup_param("kollektiv_p2_scale").save and not params:lookup_param("kollektiv_p2_voice").save)
+    key(5,1,13,1); set("scale", -3); check("a change ends the notes", lastn()=="off 60 1" and c.scale==1, lastn().." "..c.scale); key(5,1,13,0)
+    check("one note off only", sent[#sent-1]~="off 60 1")
+    check("chromatic, a 4th", play(1,4)=="on 65 110 1" and play(2,5)=="on 61 110 1")
+    set("row step", -2); check("continue", play(1,4)=="on 64 110 1", play(1,4))
+    set("row step", 2); set("scale", 13)
+    check("minor pentatonic, a 4th is 2 steps", play(1,4)=="on 65 110 1" and play(2,4)=="on 67 110 1", play(2,4))
+    set("scale", -9); set("root", 2); set("octave", -1); check("root D, octave 2", play(1,5)=="on 50 110 1", play(1,5))
+    check("roots lit", (function() blink(0) return at(A,1,13)==9 end)())
+    set("octave", 20); set("root", 20); local n = #sent; key(5,4,12,1); key(5,4,12,0); check("above 127: nothing", #sent==n)
+    blink(0); check("out of range: dark", at(A,4,12)==0)
+    set("octave", -20); set("root", -20); set("octave", 5); set("channel", 8); set("high", 5)
+    check("channel and high", play(1,5)=="on 60 115 9", play(1,5))
+    set("low", -100); set("high", 12); set("spread", 100)
+    local lo, hi = 200, 0
+    for _=1,40 do local v = tonumber(play(1,5):match("on 60 (%d+)")) lo, hi = math.min(lo, v), math.max(hi, v) end
+    check("spread: between low and high", lo>=1 and hi<=127 and hi-lo>20, lo.." "..hi)
+    set("spread", -100); set("low", 59); set("channel", -7)
+    set("high", -200); check("low is never above high", c.low==1 and c.high==1, c.low.." "..c.high); set("high", 126); set("low", 59)
+    set("midi out", 1); check("midi out 2", c.port==2); set("midi out", -1); check("port 1", c.port==1 and params:string("kollektiv_p2_midi"):find("^1: "), params:string("kollektiv_p2_midi"))
+    set("midi out", -1); check("midi off: no channel, nothing sent", c.port==0 and not params:visible("kollektiv_p2_ch") and (function() local n=#sent; key(5,1,13,1); key(5,1,13,0); return #sent==n end)())
+    set("midi out", 1); check("midi on again", c.port==1 and params:visible("kollektiv_p2_ch"))
+    -- mapped to a step pair, like any param
+    mapping(true); controls_page(); k(15,1); k(16,1); go("> kollektiv notes"); press(); go("octave")
+    local t=menu.pages[#menu.pages]; for i,r in ipairs(t.rows()) do if r.label=="octave" then t.pos=i end end; press(); mapping(false)
+    local sp = nil; for _,x in ipairs(list()) do if x.x==15 and x.y==1 then sp=x end end
+    check("the step pair", sp and sp.fn=="step" and sp.id=="kollektiv_p2_oct", sp and (tostring(sp.fn).." "..tostring(sp.id).." "..tostring(sp.x2)))
+    k(16,1); check("a step pair moves the octave", c.oct==4, c.oct); k(15,1); check("and down", c.oct==3)
+    controls_page(); k(15,1); go("clear"); press(); press(); home()
+    -- saved with its settings
+    hooks.script_post_init(); local c2 = notes()
+    check("notes loaded", c2 and c2.oct==3 and c2.high==127 and c2.low==60 and c2.x2==4 and c2.ch==2, c2 and c2.oct)
+    c = c2
+    -- moved: the settings stay
+    mapping(true); controls_page(); k(2,5); go("notes"); check("move", page():find("notes move K3"), page()); press(); k(5,5)
+    check("moved", c.x==2 and c.x2==5 and c.y2==5 and c.oct==3 and #list()==count+1)
+    -- over other mappings it asks
+    k(10,7); go("notes"); press(); k(13,6); check("asks to replace", page():find("replaces %d mappings? K3"), page())
+    press(); check("replaced", c.x==10 and c.x2==13 and #list()<count+1, #list())
+    mapping(false)
+    -- a held note ends at cleanup
+    key(5,10,15,1); hooks.script_post_cleanup(); check("cleanup ends it", lastn():find("^off"), lastn()); key(5,10,15,0)
+    hooks.script_post_init(); c = notes()
+    key(5,10,15,1); turn("grid 2 to",-1,3); check("the part goes: note off", lastn():find("^off"), lastn()); key(5,10,15,0)
+    turn("grid 2 to",1,3)
+    -- nb voices: a fake nb mod
+    do
+      local oldp = params
+      local played, act = {}, {}
+      note_players = {
+        ["fake voice"] = {
+          add_params = function() params:add_group("fv", "fake voice", 1); params:add_number("fv_cut", "fv cut", 0, 10, 5); params:hide("fv") end,
+          note_on = function(_, n, v) played[#played+1] = "on "..n.." "..string.format("%.2f", v) end,
+          note_off = function(_, n) played[#played+1] = "off "..n end,
+          active = function() act[#act+1] = "active"; params:show("fv") end,
+          inactive = function() act[#act+1] = "inactive"; params:hide("fv") end },
+        ["midi: x 1"] = {} }
+      local function fresh(script_adds)
+        params = require('core/paramset').new(); params:add_number("level", "level", 0, 7, 0)
+        if script_adds then note_players["fake voice"].add_params(); params:add_binary("nb_sentinel_param", "nb_sentinel_param") end
+        hooks.script_post_init(); c = notes()
+      end
+      fresh()
+      local opts = params:lookup_param("kollektiv_p2_voice").options
+      check("nb voices in the list, not nb's midi", opts[1]=="off" and opts[2]=="fake voice" and #opts==2, table.concat(opts, ","))
+      check("voice settings added, not in PSETs", params.lookup["fv_cut"] and not params:lookup_param("fv_cut").save and params.lookup["nb_sentinel_param"])
+      params:set("kollektiv_p2_voice", 2)
+      check("the voice is used", c.voice=="nb:fake voice" and act[#act]=="active" and nb_player_refcounts["fake voice"]==1, tostring(c.voice))
+      check("voice settings shown", params:visible("fv"))
+      local nm = #sent; key(5,10,15,1); check("plays the voice and MIDI", played[#played]=="on 60 1.00" and #sent==nm+1, played[#played]); key(5,10,15,0)
+      check("and ends both", played[#played]=="off 60" and lastn()=="off 60 2", lastn())
+      params:set("kollektiv_p2_midi", 1); nm = #sent; key(5,10,15,1); key(5,10,15,0); check("midi off: only the voice", #sent==nm and played[#played]=="off 60")
+      key(5,10,15,1); params:set("kollektiv_p2_voice", 1); check("voice off while a note plays: it ends", played[#played]=="off 60" and nb_player_refcounts["fake voice"]==nil); key(5,10,15,0)
+      params:set("kollektiv_p2_voice", 2)
+      params:set("fv_cut", 8); hooks.script_post_cleanup()
+      check("cleanup: not used", act[#act]=="inactive" and nb_player_refcounts["fake voice"]==nil)
+      fresh(); check("voice settings come back", params:get("fv_cut")==8 and c.voice=="nb:fake voice" and act[#act]=="active", params:get("fv_cut"))
+      hooks.script_post_cleanup()
+      fresh(true); check("the script added them: not again, in its PSETs", params:lookup_param("fv_cut").save and params:get("fv_cut")==5)
+      nb_player_refcounts["fake voice"] = nb_player_refcounts["fake voice"] + 1 -- the script uses it too
+      params:set("kollektiv_p2_voice", 1); check("voice off: the script keeps it", c.voice==nil and nb_player_refcounts["fake voice"]==1 and act[#act]=="active")
+      hooks.script_post_cleanup(); note_players = nil; nb_player_refcounts = nil
+      params = oldp; hooks.script_post_init(); c = notes()
+    end
+    do
+      local old = M.read_control({ fn="notes", x=1, y=5, x2=4, y2=4, port=3, voice="nb:fake voice" })
+      local new = M.read_control({ fn="notes", x=1, y=5, x2=4, y2=4, port=3, voice="nb:fake voice", out=2 })
+      check("saved before 0.8.1: a voice means no MIDI", old.port==0 and old.voice=="nb:fake voice" and new.port==3)
+    end
+    -- clear with K3 twice
+    controls_page(); if M.ctl.sel[2] then menu.key(2,1) end; k(10,7); go("clear"); press(); press()
+    check("notes cleared", not notes(), page()); home()
+    midi.vports[1] = vp1
+    -- the mappings the notes replaced come back for the tests after this
+    M.ctl.maps={}; hooks.script_post_init()
+  end
+
   -- rotation
   turn("grid 2 rotate",1); M.draw(); check("rotated: drawn in the turned grid", bottom(0)<128 and M.parts()[2].win_w==8, bottom(0)); turn("grid 2 rotate",-1)
   -- back to a port
